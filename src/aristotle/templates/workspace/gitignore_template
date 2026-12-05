@@ -1,0 +1,7 @@
+# Aristotle workspace gitignore
+# Binary blobs & rebuildable DuckDB live outside git; text & state/*.jsonl are tracked
+artifacts/
+kb.duckdb
+kb.duckdb.wal
+.aristotle.lock
+raw/runs/*/cache/

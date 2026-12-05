@@ -1,0 +1,55 @@
+# Aristotle Project Workspace Configuration
+
+[project]
+name = "{project_name}"
+default_profile = "default"
+max_concurrent_subagents = 4
+shared_cache_dir = "~/.cache/aristotle/sha256"
+
+[discovery]
+max_hits_per_connector = 15
+max_extract_per_aim = 8
+quote_match_threshold = 0.90
+connectors = ["pubmed", "ncbi", "europepmc", "openalex", "icite", "uniprot", "pdb"]
+
+[quality]
+# Years after which a peer-reviewed primary paper with 0 independent experimental follow-ups is Tier_2B
+unfollowed_grace_years = 3
+max_citing_papers_inspected = 20
+pdb_high_res_angstrom = 2.5
+
+[diogenes]
+# Enforce that Diogenes runs on a different model family than the artifact's author
+enforce_disjoint_family = true
+default_effort = "high"
+fallback_models = [
+    "openai/gpt-4.1",
+    "anthropic/claude-sonnet-4-5",
+    "gemini/gemini-2.5-pro",
+]
+
+[models.profiles.default]
+planner = "anthropic/claude-sonnet-4-5"
+screener = "anthropic/claude-haiku-4-5"
+extractor = "anthropic/claude-sonnet-4-5"
+quality_critic = "gemini/gemini-2.5-pro"
+rollup_writer = "anthropic/claude-sonnet-4-5"
+wiki_compiler = "anthropic/claude-sonnet-4-5"
+diogenes = "openai/gpt-4.1"
+
+[models.profiles.openai]
+"*" = "openai/gpt-4.1"
+diogenes = "anthropic/claude-sonnet-4-5"
+
+[models.profiles.gemini]
+"*" = "gemini/gemini-2.5-pro"
+diogenes = "anthropic/claude-sonnet-4-5"
+
+[models.profiles.local]
+"*" = "openai/local-model"
+api_base = "http://localhost:8000/v1"
+diogenes = "anthropic/claude-sonnet-4-5"
+
+[models.profiles.mock]
+"*" = "mock/deterministic-v1"
+diogenes = "mock-alt/diogenes-v1"

@@ -1,0 +1,62 @@
+---
+name: aristotle
+description: >-
+  AI-native scientific co-scientist for multi-project research workspaces. Activate when the user
+  wants to initialize an Aristotle research workspace, discover biomedical literature and sequences/structures
+  from Research Aims (`aims.md`), run recursive Aim/Sub-Aim sub-agents, compile or update `/wiki` from `/raw`,
+  query `kb.duckdb`, curate artifacts, or run a cross-model-family Diogenes epistemic critique.
+---
+
+# Aristotle Co-Scientist Skill
+
+Aristotle maintains a structured, verifiable research workspace inside **any** project folder containing `aristotle.toml` and `aims.md`.
+
+## Core Principles to Honor
+
+1. **Workspace Isolation:** Each scientific project has its own directory (`aristotle.toml`, `aims.md`, `errors.md`, `raw/aims/`, `wiki/`, `artifacts/`, `kb.duckdb`). Never mix files between project workspaces.
+2. **Recursive `/raw/aims/` vs. Researcher `/wiki/`:**
+   - `raw/aims/<Aim>/<SubAim>/` holds `<slug>_summary.md`, `<slug>_history.md`, and `{specific_evidence}.md` cards managed by Aristotle sub-agents. Do **not** hand-edit `raw/` files.
+   - `wiki/` holds the living synthesis (`wiki/index.md`, `wiki/aims/A1.md`, `wiki/artifacts-review.md`). Human edits to `wiki/` and `> [!feedback]` callouts are protected across recompiles.
+3. **Evidence Quality & Independent Replication:** Always distinguish `[Tier 1: Independently Verified]` (replicated by author/institution-disjoint groups) from `[Tier 2A: Single-Group Primary]`, `[Tier 2B: Unfollowed Primary]`, `[Tier 3: Preliminary / Unreviewed]`, and `[Contested]`.
+4. **Diogenes Authorship Seam:** When running `aristotle critique`, Diogenes diagnoses *where* and *why* an artifact fails (`[WRONG]`, `[UNSUPPORTED]`, `[UNDERSPECIFIED]`) on a **disjoint LLM family** without rewriting the summary. Confirm with the researcher before promoting traps to `errors.md`.
+
+## Standard Workflows
+
+### 1. Initialize a New Project Workspace
+```bash
+aristotle init <project-dir> --name "<Project Name>"
+# Or import an existing aims file:
+aristotle init <project-dir> --aims ./my_aims.md
+```
+
+### 2. Author or Refine `aims.md`
+Use Markdown headings (`##` for Aims, `###` for Sub-Aims) with stable `{#A1}`, `{#A1.1}` IDs and optional scope directives:
+```markdown
+## Aim 1 — Mechanism of X {#A1}
+Question: Which structural features govern X?
+Organisms: Homo sapiens
+Exclude: Plant homologs
+Databases: pubmed, ncbi, europepmc, openalex, icite, uniprot, pdb
+```
+
+### 3. Run Scoped Sub-Agent Discovery & Roll-Up
+```bash
+aristotle run --workspace <project-dir> --aim A1 --profile default
+aristotle run --workspace <project-dir> --aim A1.1 --model gemini/gemini-2.5-pro --perspective gemini
+aristotle compare --workspace <project-dir> --aim A1.1 --perspectives default,gemini
+```
+
+### 4. Run Diogenes Cross-Model-Family Critique
+```bash
+aristotle critique run wiki/aims/A1.md --workspace <project-dir> --effort high
+aristotle critique promote <review-file> --workspace <project-dir> --note "<generalizable trap>"
+```
+
+### 5. Curate Artifacts, Collect Feedback & Query DuckDB
+```bash
+aristotle feedback add --workspace <project-dir> --aim A1.1 "<instruction>"
+aristotle feedback collect --workspace <project-dir>
+aristotle artifact add <file> --workspace <project-dir> --aim A1.1 --note "<reason>"
+aristotle sql "SELECT claim_id, evidence_tier, independent_replications, statement FROM claims" --workspace <project-dir>
+aristotle lint --workspace <project-dir>
+```

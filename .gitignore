@@ -1,0 +1,14 @@
+# Python build & environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local test workspaces & DB locks
+*.duckdb
+*.duckdb.wal
+.aristotle.lock
