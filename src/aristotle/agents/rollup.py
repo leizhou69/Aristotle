@@ -41,8 +41,11 @@ class RollUpAgent:
         perspective: str,
         errors_ledger_text: str,
         model_override: str | None = None,
+        effort: str | None = None,
     ) -> Path:
         writer_model = profile.model_for_role("rollup_writer", override=model_override)
+        eff = effort if effort is not None else profile.effort
+        max_tok = profile.structured_max_tokens
         parent_folder = folder_paths[parent.aim_id]
         summary_path = parent_folder / f"{parent.slug}_summary.md"
         history_path = parent_folder / f"{parent.slug}_history.md"
@@ -84,6 +87,8 @@ class RollUpAgent:
             user=inspect_user,
             schema=RollUpInspectionRequest,
             model=writer_model,
+            effort=eff,
+            max_tokens=max_tok,
             api_base=profile.api_base,
         )
 
@@ -111,11 +116,15 @@ class RollUpAgent:
             user=roll_user,
             schema=RollUpOutput,
             model=writer_model,
+            effort=eff,
+            max_tokens=max_tok,
             api_base=profile.api_base,
         )
 
         stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         models_used = {"rollup_writer": writer_model}
+        if eff:
+            models_used["effort"] = eff
         md_lines = [
             "---",
             f"aim_id: {parent.aim_id}",

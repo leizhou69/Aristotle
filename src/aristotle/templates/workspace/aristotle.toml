@@ -18,8 +18,8 @@ unfollowed_grace_years = 3
 max_citing_papers_inspected = 20
 pdb_high_res_angstrom = 2.5
 
-[diogenes]
-# Enforce that Diogenes runs on a different model family than the artifact's author
+[Internal_critic]
+# Enforce that Aristotle's automated Internal_critic runs on a different model family than the artifact's author
 enforce_disjoint_family = true
 default_effort = "high"
 fallback_models = [
@@ -35,21 +35,31 @@ extractor = "anthropic/claude-sonnet-4-5"
 quality_critic = "gemini/gemini-2.5-pro"
 rollup_writer = "anthropic/claude-sonnet-4-5"
 wiki_compiler = "anthropic/claude-sonnet-4-5"
-diogenes = "openai/gpt-4.1"
+Internal_critic = "openai/gpt-4.1"
+structured_max_tokens = 16384
 
 [models.profiles.openai]
 "*" = "openai/gpt-4.1"
-diogenes = "anthropic/claude-sonnet-4-5"
+Internal_critic = "anthropic/claude-sonnet-4-5"
+structured_max_tokens = 16384
 
 [models.profiles.gemini]
 "*" = "gemini/gemini-2.5-pro"
-diogenes = "anthropic/claude-sonnet-4-5"
+Internal_critic = "openai/gpt-4.1"
+structured_max_tokens = 24576
+
+[models.profiles.gemini_neon]
+"*" = "gemini/gemini-4-neon"
+effort = "high"
+structured_max_tokens = 32768
+Internal_critic = "openai/gpt-4.1"
 
 [models.profiles.local]
 "*" = "openai/local-model"
 api_base = "http://localhost:8000/v1"
-diogenes = "anthropic/claude-sonnet-4-5"
+Internal_critic = "anthropic/claude-sonnet-4-5"
+structured_max_tokens = 16384
 
 [models.profiles.mock]
 "*" = "mock/deterministic-v1"
-diogenes = "mock-alt/diogenes-v1"
+Internal_critic = "mock-alt/internal-critic-v1"

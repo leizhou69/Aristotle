@@ -212,3 +212,74 @@ def test_portable_skill_installer(tmp_path: Path) -> None:
     assert (fake_home / ".gemini" / "config" / "skills" / "aristotle" / "SKILL.md").is_file()
     assert (fake_home / ".claude" / "skills" / "aristotle" / "SKILL.md").is_file()
     assert (local_proj / ".agents" / "skills" / "aristotle" / "SKILL.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_internal_critic_config_and_structured_truncation_retry(tmp_path: Path) -> None:
+    from pydantic import BaseModel
+
+    from aristotle.agents.internal_critic import InternalCritic
+    from aristotle.config import load_workspace_config
+    from aristotle.models.gateway import CompletionResult, LiveModelGateway
+
+    # 1. Verify [Internal_critic] + profile effort/structured_max_tokens parsing
+    ws = tmp_path / "ws_new"
+    cfg = init_workspace(ws, project_name="Test New Config")
+    neon_prof = cfg.get_profile("gemini_neon")
+    assert neon_prof.model_for_role("extractor") == "gemini/gemini-4-neon"
+    assert neon_prof.model_for_role("Internal_critic") == "openai/gpt-4.1"
+    assert neon_prof.effort == "high"
+    assert neon_prof.structured_max_tokens == 32768
+    assert "effort" not in neon_prof.roles
+    assert "structured_max_tokens" not in neon_prof.roles
+    assert cfg.internal_critic.enforce_disjoint_family is True
+    assert cfg.diogenes is cfg.internal_critic
+    assert InternalCritic is DiogenesCritic
+
+    # 2. Verify legacy [diogenes] config still loads cleanly
+    ws_old = tmp_path / "ws_old"
+    ws_old.mkdir()
+    (ws_old / "aristotle.toml").write_text(
+        '[project]\nname = "Legacy"\n\n'
+        '[diogenes]\nenforce_disjoint_family = false\ndefault_effort = "medium"\n\n'
+        '[models.profiles.default]\n"*" = "gemini/gemini-2.5-pro"\ndiogenes = "openai/gpt-4.1"\n',
+        encoding="utf-8",
+    )
+    cfg_old = load_workspace_config(ws_old)
+    assert cfg_old.internal_critic.enforce_disjoint_family is False
+    assert cfg_old.internal_critic.default_effort == "medium"
+    assert cfg_old.get_profile("default").model_for_role("Internal_critic") == "openai/gpt-4.1"
+
+    # 3. Verify complete_structured forwards effort and expands max_tokens on length truncation
+    class DummySchema(BaseModel):
+        value: int
+
+    calls: list[dict[str, object]] = []
+
+    class TruncatingGateway(LiveModelGateway):
+        async def complete_text(
+            self,
+            system: str,
+            user: str,
+            model: str,
+            effort: str | None = None,
+            max_tokens: int = 16384,
+            api_base: str | None = None,
+        ) -> CompletionResult:
+            calls.append({"effort": effort, "max_tokens": max_tokens, "model": model})
+            if len(calls) == 1:
+                return CompletionResult(text="", model=model, stop_reason="length")
+            return CompletionResult(text='{"value": 42}', model=model, stop_reason="stop")
+
+    out = await TruncatingGateway().complete_structured(
+        system="sys",
+        user="usr",
+        schema=DummySchema,
+        model="gemini/gemini-4-neon",
+        effort="high",
+        max_tokens=16384,
+    )
+    assert out.value == 42
+    assert len(calls) == 2
+    assert calls[0]["effort"] == "high" and calls[0]["max_tokens"] == 16384
+    assert calls[1]["effort"] == "high" and calls[1]["max_tokens"] == 32768

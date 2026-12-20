@@ -4,7 +4,7 @@ description: >-
   AI-native scientific co-scientist for multi-project research workspaces. Activate when the user
   wants to initialize an Aristotle research workspace, discover biomedical literature and sequences/structures
   from Research Aims (`aims.md`), run recursive Aim/Sub-Aim sub-agents, compile or update `/wiki` from `/raw`,
-  query `kb.duckdb`, curate artifacts, or run a cross-model-family Diogenes epistemic critique.
+  query `kb.duckdb`, curate artifacts, or run a cross-model-family Internal_critic KB quality check.
 ---
 
 # Aristotle Co-Scientist Skill
@@ -18,7 +18,7 @@ Aristotle maintains a structured, verifiable research workspace inside **any** p
    - `raw/aims/<Aim>/<SubAim>/` holds `<slug>_summary.md`, `<slug>_history.md`, and `{specific_evidence}.md` cards managed by Aristotle sub-agents. Do **not** hand-edit `raw/` files.
    - `wiki/` holds the living synthesis (`wiki/index.md`, `wiki/aims/A1.md`, `wiki/artifacts-review.md`). Human edits to `wiki/` and `> [!feedback]` callouts are protected across recompiles.
 3. **Evidence Quality & Independent Replication:** Always distinguish `[Tier 1: Independently Verified]` (replicated by author/institution-disjoint groups) from `[Tier 2A: Single-Group Primary]`, `[Tier 2B: Unfollowed Primary]`, `[Tier 3: Preliminary / Unreviewed]`, and `[Contested]`.
-4. **Diogenes Authorship Seam:** When running `aristotle critique`, Diogenes diagnoses *where* and *why* an artifact fails (`[WRONG]`, `[UNSUPPORTED]`, `[UNDERSPECIFIED]`) on a **disjoint LLM family** without rewriting the summary. Confirm with the researcher before promoting traps to `errors.md`.
+4. **Internal_critic Authorship Seam:** When running `aristotle critique`, Aristotle's `Internal_critic` diagnoses *where* and *why* an artifact fails (`[WRONG]`, `[UNSUPPORTED]`, `[UNDERSPECIFIED]`) on a **disjoint LLM family** without rewriting the summary. Confirm with the researcher before promoting traps to `errors.md`.
 
 ## Standard Workflows
 
@@ -50,7 +50,7 @@ aristotle run --workspace <project-dir> --aim A1.1 --model anthropic/claude-sonn
 aristotle compare --workspace <project-dir> --aim A1.1 --perspectives gemini,claude
 ```
 
-### 4. Run Diogenes Cross-Model-Family Critique
+### 4. Run Internal_critic Cross-Model-Family KB QC
 ```bash
 # Critique a compiled wiki page, a raw Aim summary, or aims.md itself:
 aristotle critique run wiki/aims/A1.md --workspace <project-dir> --effort high

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aristotle.agents.coordinator import Coordinator
-from aristotle.agents.diogenes import DiogenesCritic
+from aristotle.agents.internal_critic import InternalCritic
 from aristotle.config import load_workspace_config
 from aristotle.domain.models import FeedbackRecord
 from aristotle.store.repository import RepositoryBroker
@@ -37,8 +37,9 @@ def build_mcp_server() -> Any:
         aim_id: str | None = None,
         profile: str | None = None,
         model: str | None = None,
+        effort: str | None = None,
         perspective: str | None = None,
-        with_diogenes: bool = False,
+        with_internal_critic: bool = False,
     ) -> dict[str, Any]:
         """Run independent Aim sub-agent discovery, bottom-up roll-up, and wiki synthesis."""
         cfg = load_workspace_config(Path(workspace))
@@ -47,8 +48,9 @@ def build_mcp_server() -> Any:
             scope_aim_id=aim_id,
             profile_name=profile,
             model_override=model,
+            effort=effort,
             perspective=perspective,
-            with_diogenes=with_diogenes,
+            with_internal_critic=with_internal_critic,
         )
 
     @mcp.tool()
@@ -70,11 +72,11 @@ def build_mcp_server() -> Any:
         model: str | None = None,
         effort: str = "high",
     ) -> dict[str, Any]:
-        """Run Diogenes cross-model-family epistemic critique on a summary, wiki page, or aims.md."""
+        """Run Internal_critic cross-model-family KB QC on a summary, wiki page, or aims.md."""
         cfg = load_workspace_config(Path(workspace))
         broker = RepositoryBroker(cfg.db_path, cfg.state_dir)
         tpath = Path(target_path) if Path(target_path).is_absolute() else (cfg.root / target_path)
-        rec = await DiogenesCritic(cfg, broker).critique(
+        rec = await InternalCritic(cfg, broker).critique(
             target_path=tpath,
             requested_model=model,
             effort=effort,

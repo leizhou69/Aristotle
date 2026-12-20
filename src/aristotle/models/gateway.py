@@ -35,7 +35,7 @@ class ModelGateway(Protocol):
         user: str,
         model: str,
         effort: str | None = None,
-        max_tokens: int = 8192,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> CompletionResult: ...
 
@@ -45,7 +45,8 @@ class ModelGateway(Protocol):
         user: str,
         schema: type[T],
         model: str,
-        max_tokens: int = 4096,
+        effort: str | None = None,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> T: ...
 
@@ -71,7 +72,7 @@ class LiveModelGateway:
         user: str,
         model: str,
         effort: str | None = None,
-        max_tokens: int = 8192,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> CompletionResult:
         if model.startswith(("mock/", "mock-alt/")):
@@ -118,7 +119,7 @@ class LiveModelGateway:
         except ImportError:
             pass
 
-        # 2. Direct HTTP fallback (zero extra SDKs needed; no stop sequences so Diogenes never truncates)
+        # 2. Direct HTTP fallback (zero extra SDKs needed; no stop sequences so Internal_critic never truncates)
         return await self._direct_http_complete(
             system=system,
             user=user,
@@ -242,7 +243,8 @@ class LiveModelGateway:
         user: str,
         schema: type[T],
         model: str,
-        max_tokens: int = 4096,
+        effort: str | None = None,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> T:
         if model.startswith(("mock/", "mock-alt/")):
@@ -251,6 +253,7 @@ class LiveModelGateway:
                 user=user,
                 schema=schema,
                 model=model,
+                effort=effort,
                 max_tokens=max_tokens,
                 api_base=api_base,
             )
@@ -265,22 +268,38 @@ class LiveModelGateway:
             system=augmented_system,
             user=user,
             model=model,
+            effort=effort,
             max_tokens=max_tokens,
             api_base=api_base,
         )
         try:
+            if not res.text.strip():
+                raise ValueError(
+                    f"Model '{res.model}' returned empty content (stop_reason='{res.stop_reason}', "
+                    f"max_tokens={max_tokens})."
+                )
             return schema.model_validate_json(_extract_json_str(res.text))
         except (ValidationError, ValueError) as first_err:
-            # Bounded 1-shot validation repair for open-weight / local models
-            repair_user = (
-                f"{user}\n\nYour previous response failed JSON schema validation:\n{first_err}\n"
-                f"Previous output:\n{res.text}\n\nReturn ONLY corrected JSON."
-            )
+            # Bounded 1-shot retry: expand token budget when reasoning/output truncated
+            truncated = not res.text.strip() or res.stop_reason in ("length", "MAX_TOKENS")
+            retry_max_tokens = min(max(max_tokens * 2, 32768), 65536) if truncated else max_tokens
+            if truncated:
+                repair_user = (
+                    f"{user}\n\nYour previous response was truncated (stop_reason={res.stop_reason}) "
+                    "before emitting valid JSON. Keep internal reasoning concise and output ONLY the "
+                    "complete valid JSON object matching the schema."
+                )
+            else:
+                repair_user = (
+                    f"{user}\n\nYour previous response failed JSON schema validation:\n{first_err}\n"
+                    f"Previous output:\n{res.text}\n\nReturn ONLY corrected JSON."
+                )
             res2 = await self.complete_text(
                 system=augmented_system,
                 user=repair_user,
                 model=model,
-                max_tokens=max_tokens,
+                effort=effort,
+                max_tokens=retry_max_tokens,
                 api_base=api_base,
             )
             return schema.model_validate_json(_extract_json_str(res2.text))
@@ -295,10 +314,10 @@ class DeterministicMockGateway:
         user: str,
         model: str,
         effort: str | None = None,
-        max_tokens: int = 8192,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> CompletionResult:
-        if "Diogenes" in system or "charter_diogenes" in system:
+        if any(tok in system for tok in ("Internal_critic", "charter_internal_critic", "Diogenes", "charter_diogenes")):
             if "[UNVERIFIED_OVERCLAIM_MARKER]" in user or "Tier 3" in user and "definitively proves" in user:
                 txt = (
                     "VERDICT: OBJECTIONS_RAISED\n\n"
@@ -328,7 +347,8 @@ class DeterministicMockGateway:
         user: str,
         schema: type[T],
         model: str,
-        max_tokens: int = 4096,
+        effort: str | None = None,
+        max_tokens: int = 16384,
         api_base: str | None = None,
     ) -> T:
         sname = schema.__name__

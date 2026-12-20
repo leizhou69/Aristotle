@@ -91,10 +91,15 @@ class AimSubAgent:
         feedback_items: list[FeedbackRecord],
         errors_ledger_text: str,
         model_override: str | None = None,
+        effort: str | None = None,
     ) -> DiscoverySubmission:
         planner_model = profile.model_for_role("planner", override=model_override)
         extractor_model = profile.model_for_role("extractor", override=model_override)
+        eff = effort if effort is not None else profile.effort
+        max_tok = profile.structured_max_tokens
         models_used = {"planner": planner_model, "extractor": extractor_model}
+        if eff:
+            models_used["effort"] = eff
 
         summary_file = aim_folder / f"{aim.slug}_summary.md"
         history_file = aim_folder / f"{aim.slug}_history.md"
@@ -120,6 +125,7 @@ class AimSubAgent:
             f"AIM_TITLE: {aim.title}\n"
             f"QUESTION: {aim.question}\n"
             f"SCOPE_ORGANISMS: {', '.join(aim.scope_hints.organisms)}\n"
+            f"SCOPE_INCLUDE: {', '.join(aim.scope_hints.include)}\n"
             f"SCOPE_EXCLUDE: {', '.join(aim.scope_hints.exclude)}\n"
             f"BODY:\n{aim.body}\n\n"
             f"STANDING_ERRORS_TO_AVOID:\n{errors_ledger_text[:2000]}\n\n"
@@ -131,11 +137,14 @@ class AimSubAgent:
             user=plan_user,
             schema=QueryPlanOutput,
             model=planner_model,
+            effort=eff,
+            max_tokens=max_tok,
             api_base=profile.api_base,
         )
 
-        # 2. Execute connector searches & deduplicate sources
+        # 2. Execute connector searches & deduplicate sources (round-robin across queries so no single query starves extraction)
         sources_by_id: dict[str, SourceRecord] = {}
+        per_query_sources: list[list[SourceRecord]] = []
         sequences: list[SequenceRecord] = []
         structures: list[StructureRecord] = []
         queries_log: list[dict[str, Any]] = []
@@ -153,12 +162,19 @@ class AimSubAgent:
                     "error": res.error,
                 }
             )
-            for s in res.sources:
-                sources_by_id.setdefault(s.source_id, s)
+            if res.sources:
+                per_query_sources.append(list(res.sources))
             for seq in res.sequences:
                 seq.aim_id = aim.aim_id
                 sequences.append(seq)
             structures.extend(res.structures)
+
+        max_q_len = max((len(lst) for lst in per_query_sources), default=0)
+        for idx_in_q in range(max_q_len):
+            for lst in per_query_sources:
+                if idx_in_q < len(lst):
+                    s = lst[idx_in_q]
+                    sources_by_id.setdefault(s.source_id, s)
 
         all_sources = list(sources_by_id.values())
 
@@ -219,6 +235,8 @@ class AimSubAgent:
                 user=ext_user,
                 schema=ExtractionOutput,
                 model=extractor_model,
+                effort=eff,
+                max_tokens=max_tok,
                 api_base=profile.api_base,
             )
             open_questions = ext_out.open_questions

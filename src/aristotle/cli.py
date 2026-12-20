@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from aristotle.agents.coordinator import Coordinator
-from aristotle.agents.diogenes import DiogenesCritic, promote_to_errors_ledger
+from aristotle.agents.internal_critic import InternalCritic, promote_to_errors_ledger
 from aristotle.aims import load_aims_file
 from aristotle.artifacts.store import ArtifactStore
 from aristotle.config import load_workspace_config
@@ -23,12 +23,12 @@ from aristotle.workspace import init_workspace, install_skill, lint_workspace
 
 app = typer.Typer(
     name="aristotle",
-    help="Aristotle: Multi-project AI co-scientist with recursive Aim sub-agents, DuckDB provenance, and Diogenes critique.",
+    help="Aristotle: Multi-project AI co-scientist with recursive Aim sub-agents, DuckDB provenance, and Internal_critic QC.",
     no_args_is_help=True,
 )
 feedback_app = typer.Typer(help="Record and harvest researcher feedback.")
 artifact_app = typer.Typer(help="Manage local curated artifacts in DuckDB.")
-critique_app = typer.Typer(help="Run Diogenes cross-model-family critiques and promote findings to errors.md.")
+critique_app = typer.Typer(help="Run Internal_critic cross-model-family KB QC and promote findings to errors.md.")
 
 app.add_typer(feedback_app, name="feedback")
 app.add_typer(artifact_app, name="artifact")
@@ -108,9 +108,15 @@ def cmd_run(
     aim: str | None = typer.Option(None, "--aim", "-a", help="Scope run to a specific Aim or Sub-Aim (e.g. A1.1)."),
     profile: str | None = typer.Option(None, "--profile", "-p", help="Model profile in aristotle.toml (e.g. default, openai, gemini, local, mock)."),
     model: str | None = typer.Option(None, "--model", "-m", help="Runtime provider/model override for all discovery roles."),
+    effort: str | None = typer.Option(None, "--effort", help="Optional reasoning effort override: none|low|medium|high."),
     perspective: str | None = typer.Option(None, "--perspective", help="Label for this LLM perspective."),
     compile_wiki: bool = typer.Option(True, "--compile/--no-compile", help="Compile wiki/ after roll-up."),
-    with_diogenes: bool = typer.Option(False, "--with-diogenes", help="Automatically run Diogenes critique on compiled Aim pages."),
+    with_internal_critic: bool = typer.Option(
+        False,
+        "--with-internal-critic",
+        "--with-diogenes",
+        help="Automatically run Aristotle's Internal_critic QC on compiled Aim pages.",
+    ),
     workspace: Path | None = typer.Option(None, "--workspace", "-w"),
 ) -> None:
     """Run independent Aim sub-agents, verify quotes & replication quality, roll up parent Aims, and update wiki."""
@@ -121,9 +127,10 @@ def cmd_run(
             scope_aim_id=aim,
             profile_name=profile,
             model_override=model,
+            effort=effort,
             perspective=perspective,
             compile_wiki=compile_wiki,
-            with_diogenes=with_diogenes,
+            with_internal_critic=with_internal_critic,
         )
     )
     console.print(f"[bold green]Completed run `{result['run_id']}`[/bold green]")
@@ -131,8 +138,8 @@ def cmd_run(
     console.print(f"  • Parent aims rolled up:  {result['rolled_up_aims']}")
     console.print(f"  • Sources processed:      {result['sources_processed']}")
     console.print(f"  • Verified claims stored: {result['verified_claims']}")
-    if result["diogenes_reviews"]:
-        console.print(f"  • Diogenes critiques:     {result['diogenes_reviews']}")
+    if result["internal_critic_reviews"]:
+        console.print(f"  • Internal_critic QC:     {result['internal_critic_reviews']}")
 
 
 @app.command("rollup")
@@ -140,6 +147,7 @@ def cmd_rollup(
     aim: str | None = typer.Option(None, "--aim", "-a"),
     profile: str | None = typer.Option(None, "--profile", "-p"),
     model: str | None = typer.Option(None, "--model", "-m"),
+    effort: str | None = typer.Option(None, "--effort", help="Optional reasoning effort override: none|low|medium|high."),
     perspective: str | None = typer.Option(None, "--perspective"),
     workspace: Path | None = typer.Option(None, "--workspace", "-w"),
 ) -> None:
@@ -151,6 +159,7 @@ def cmd_rollup(
             scope_aim_id=aim,
             profile_name=profile,
             model_override=model,
+            effort=effort,
             perspective=perspective,
         )
     )
@@ -185,12 +194,12 @@ def cmd_critique_run(
     allow_same_family: bool = typer.Option(False, "--allow-same-family", help="Override the disjoint model-family rule."),
     workspace: Path | None = typer.Option(None, "--workspace", "-w"),
 ) -> None:
-    """Run Diogenes epistemic critique against an Aim summary, wiki page, or `aims.md`."""
+    """Run Internal_critic epistemic QC against an Aim summary, wiki page, or `aims.md`."""
     cfg = load_workspace_config(workspace)
     broker = RepositoryBroker(cfg.db_path, cfg.state_dir)
     target_path = _resolve_critique_target(target, cfg)
 
-    critic = DiogenesCritic(cfg, broker)
+    critic = InternalCritic(cfg, broker)
     rec = asyncio.run(
         critic.critique(
             target_path=target_path,
@@ -201,18 +210,18 @@ def cmd_critique_run(
         )
     )
     console.print(
-        f"[bold cyan]Diogenes verdict:[/bold cyan] {rec.verdict} "
+        f"[bold cyan]Internal_critic verdict:[/bold cyan] {rec.verdict} "
         f"(critic=`{rec.critic_model}`, review=`{rec.review_path}`)"
     )
 
 
 @critique_app.command("promote")
 def cmd_critique_promote(
-    review_file: Path = typer.Argument(..., help="Path to the Diogenes `.review-<model>.md` sidecar file."),
+    review_file: Path = typer.Argument(..., help="Path to the Internal_critic `.review-<model>.md` sidecar file."),
     note: str = typer.Option(..., "--note", "-n", help="Concise standing error/bias description to append to errors.md."),
     workspace: Path | None = typer.Option(None, "--workspace", "-w"),
 ) -> None:
-    """Promote a researcher-confirmed Diogenes objection into `<workspace>/errors.md`."""
+    """Promote a researcher-confirmed Internal_critic objection into `<workspace>/errors.md`."""
     cfg = load_workspace_config(workspace)
     broker = RepositoryBroker(cfg.db_path, cfg.state_dir)
     rpath = review_file if review_file.is_absolute() else (cfg.root / review_file)

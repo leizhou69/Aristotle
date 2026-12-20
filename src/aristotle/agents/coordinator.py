@@ -1,4 +1,4 @@
-"""Coordinator: Orchestrates `aims.md` diffing, concurrent leaf `AimSubAgent` runs, single-writer DuckDB commits, bottom-up `RollUpAgent`, Wiki compilation, and optional Diogenes critique."""
+"""Coordinator: Orchestrates `aims.md` diffing, concurrent leaf `AimSubAgent` runs, single-writer DuckDB commits, bottom-up `RollUpAgent`, Wiki compilation, and optional Internal_critic QC."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from aristotle.agents.diogenes import DiogenesCritic
+from aristotle.agents.internal_critic import InternalCritic
 from aristotle.agents.rollup import RollUpAgent
 from aristotle.agents.subagent import AimSubAgent
 from aristotle.aims import (
@@ -55,8 +55,10 @@ class Coordinator:
         scope_aim_id: str | None = None,
         profile_name: str | None = None,
         model_override: str | None = None,
+        effort: str | None = None,
         perspective: str | None = None,
         compile_wiki: bool = True,
+        with_internal_critic: bool = False,
         with_diogenes: bool = False,
     ) -> dict[str, Any]:
         self.broker.initialize()
@@ -68,17 +70,23 @@ class Coordinator:
         folder_paths = ensure_aim_folder_tree(self.cfg.raw_aims_dir, nodes, node_map)
 
         profile = self.cfg.get_profile(profile_name)
+        eff = effort if effort is not None else profile.effort
         primary_model = profile.model_for_role("extractor", override=model_override)
         persp = perspective or profile.name
         gw = self._gateway or create_gateway(primary_model)
 
         root_run_id = f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        run_models = dict(profile.roles)
+        if model_override:
+            run_models["override"] = model_override
+        if eff:
+            run_models["effort"] = eff
         root_run = RunRecord(
             run_id=root_run_id,
             aim_id=scope_aim_id,
             run_kind="discovery",
             perspective=persp,
-            models_used=dict(profile.roles, **({"override": model_override} if model_override else {})),
+            models_used=run_models,
             status="running",
         )
         self.broker.upsert_run(root_run)
@@ -116,6 +124,7 @@ class Coordinator:
                         feedback_items=fb_items,
                         errors_ledger_text=errors_text,
                         model_override=model_override,
+                        effort=eff,
                     )
                     await self.broker.submit_discovery(sub)
                     self.broker.mark_feedback_consumed([f.feedback_id for f in fb_items], root_run_id)
@@ -141,6 +150,7 @@ class Coordinator:
                 perspective=persp,
                 errors_ledger_text=errors_text,
                 model_override=model_override,
+                effort=eff,
             )
             rolled_up_paths.append(str(rpath.relative_to(self.cfg.root)))
 
@@ -151,6 +161,7 @@ class Coordinator:
             "run_id": root_run_id,
             "perspective": persp,
             "profile": profile.name,
+            "effort": eff,
             "scope_aim_id": scope_aim_id,
             "leaf_aims_executed": leaf_ids,
             "parent_aims_rolled_up": parent_rollup_ids,
@@ -171,8 +182,8 @@ class Coordinator:
             )
 
         critique_reviews: list[str] = []
-        if with_diogenes:
-            critic = DiogenesCritic(self.cfg, self.broker, gateway=self._gateway)
+        if with_internal_critic or with_diogenes:
+            critic = InternalCritic(self.cfg, self.broker, gateway=self._gateway)
             targets = [p for p in compiled_pages if p.parent.name == "aims"]
             if not targets and leaf_ids:
                 lnode = node_map[leaf_ids[0]]
@@ -199,6 +210,7 @@ class Coordinator:
             "sources_processed": total_sources,
             "verified_claims": total_claims,
             "compiled_wiki_pages": [str(p.relative_to(self.cfg.root)) for p in compiled_pages],
+            "internal_critic_reviews": critique_reviews,
             "diogenes_reviews": critique_reviews,
         }
 
@@ -207,12 +219,14 @@ class Coordinator:
         scope_aim_id: str | None = None,
         profile_name: str | None = None,
         model_override: str | None = None,
+        effort: str | None = None,
         perspective: str | None = None,
     ) -> list[str]:
         nodes, node_map = load_aims_file(self.cfg.aims_path, write_missing_ids=False)
         folder_paths = ensure_aim_folder_tree(self.cfg.raw_aims_dir, nodes, node_map)
         _, parent_ids = postorder_aim_ids(scope_aim_id, nodes, node_map)
         profile = self.cfg.get_profile(profile_name)
+        eff = effort if effort is not None else profile.effort
         writer_model = profile.model_for_role("rollup_writer", override=model_override)
         gw = self._gateway or create_gateway(writer_model)
         errors_text = self.cfg.errors_path.read_text(encoding="utf-8") if self.cfg.errors_path.exists() else ""
@@ -232,6 +246,7 @@ class Coordinator:
                 perspective=perspective or profile.name,
                 errors_ledger_text=errors_text,
                 model_override=model_override,
+                effort=eff,
             )
             out.append(str(rpath.relative_to(self.cfg.root)))
         return out
