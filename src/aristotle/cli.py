@@ -15,6 +15,7 @@ from aristotle.agents.internal_critic import InternalCritic, promote_to_errors_l
 from aristotle.aims import load_aims_file
 from aristotle.artifacts.store import ArtifactStore
 from aristotle.config import load_workspace_config
+from aristotle.connectors.base import OPENALEX_MAILTO_WARNING, is_openalex_mailto_configured
 from aristotle.connectors.local_mcp import import_local_file
 from aristotle.domain.models import EvidenceTier, FeedbackRecord
 from aristotle.store.repository import RepositoryBroker
@@ -121,6 +122,14 @@ def cmd_run(
 ) -> None:
     """Run independent Aim sub-agents, verify quotes & replication quality, roll up parent Aims, and update wiki."""
     cfg = load_workspace_config(workspace)
+    prof = cfg.get_profile(profile)
+    primary_model = prof.model_for_role("extractor", override=model)
+    if (
+        not primary_model.startswith("mock")
+        and "openalex" in cfg.discovery.connectors
+        and not is_openalex_mailto_configured()
+    ):
+        console.print(f"[bold yellow]Warning:[/bold yellow] {OPENALEX_MAILTO_WARNING}")
     coord = Coordinator(cfg)
     result = asyncio.run(
         coord.run(
@@ -138,6 +147,11 @@ def cmd_run(
     console.print(f"  • Parent aims rolled up:  {result['rolled_up_aims']}")
     console.print(f"  • Sources processed:      {result['sources_processed']}")
     console.print(f"  • Verified claims stored: {result['verified_claims']}")
+    orph = result.get("orphaned_aim_dirs") or {}
+    if orph.get("pruned") or orph.get("archived"):
+        console.print(
+            f"  • Orphaned Aim dirs:      pruned={orph.get('pruned', [])}, archived={orph.get('archived', [])}"
+        )
     if result["internal_critic_reviews"]:
         console.print(f"  • Internal_critic QC:     {result['internal_critic_reviews']}")
 
@@ -330,7 +344,12 @@ def cmd_artifact_drop(
 @artifact_app.command("add")
 def cmd_artifact_add(
     file_path: Path = typer.Argument(..., help="Local PDF, FASTA, PDB/mmCIF, or table file to import."),
-    aim: str | None = typer.Option(None, "--aim", "-a"),
+    aim: list[str] | None = typer.Option(
+        None,
+        "--aim",
+        "-a",
+        help="Aim ID(s) to tag (repeatable or comma-separated, e.g. --aim A1.3 --aim A4.1).",
+    ),
     note: str = typer.Option("", "--note", "-n"),
     workspace: Path | None = typer.Option(None, "--workspace", "-w"),
 ) -> None:
@@ -338,13 +357,14 @@ def cmd_artifact_add(
     cfg = load_workspace_config(workspace)
     broker = RepositoryBroker(cfg.db_path, cfg.state_dir)
     store = ArtifactStore(cfg.artifacts_dir, cfg.shared_cache_dir)
-    art, src, seqs, structs = import_local_file(file_path.resolve(), store, aim_id=aim, note=note)
+    art, src, seqs, structs = import_local_file(file_path.resolve(), store, aim_ids=aim, note=note)
     with broker._writer_conn() as conn:
         broker._upsert_source(conn, src)
     broker.record_artifact(art, sequences=seqs, structures=structs)
     console.print(
         f"[green]Imported `{art.filename}`[/green] → `{art.artifact_id[:12]}` "
-        f"(sequences={len(seqs)}, structures={len(structs)})"
+        f"(aims={art.aim_ids}, full_text_chars={len(src.full_text)}, "
+        f"sequences={len(seqs)}, structures={len(structs)})"
     )
 
 

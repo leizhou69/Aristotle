@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,19 +21,35 @@ from aristotle.aims import (
     ensure_aim_folder_tree,
     load_aims_file,
     postorder_aim_ids,
+    prune_orphaned_aim_dirs,
 )
 from aristotle.artifacts.store import ArtifactStore
 from aristotle.config import WorkspaceConfig
 from aristotle.connectors import (
+    OPENALEX_MAILTO_WARNING,
+    ConnectorResult,
+    EuropePMCConnector,
     ICiteConnector,
     OpenAlexConnector,
+    PubMedConnector,
     SourceConnector,
     build_connector_map,
+    is_openalex_mailto_configured,
 )
 from aristotle.domain.models import RunRecord
 from aristotle.models.gateway import ModelGateway, create_gateway
 from aristotle.store.repository import RepositoryBroker
 from aristotle.wiki.compiler import WikiCompiler, collect_workspace_feedback
+
+logger = logging.getLogger(__name__)
+
+
+class _OfflineNoOpConnector:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    async def search(self, query: str, max_results: int = 10) -> ConnectorResult:
+        return ConnectorResult()
 
 
 class Coordinator:
@@ -68,12 +86,20 @@ class Coordinator:
         prev_map = self.broker.record_aim_tree(nodes)
         diffs = diff_aim_trees(prev_map, node_map)
         folder_paths = ensure_aim_folder_tree(self.cfg.raw_aims_dir, nodes, node_map)
+        orphan_report = prune_orphaned_aim_dirs(self.cfg.raw_aims_dir, folder_paths)
 
         profile = self.cfg.get_profile(profile_name)
         eff = effort if effort is not None else profile.effort
         primary_model = profile.model_for_role("extractor", override=model_override)
+        is_mock = primary_model.startswith("mock")
         persp = perspective or profile.name
         gw = self._gateway or create_gateway(primary_model)
+
+        run_warnings: list[str] = []
+        if not is_mock and "openalex" in self.cfg.discovery.connectors and not is_openalex_mailto_configured():
+            run_warnings.append(OPENALEX_MAILTO_WARNING)
+            logger.warning(OPENALEX_MAILTO_WARNING)
+            warnings.warn(OPENALEX_MAILTO_WARNING, UserWarning, stacklevel=2)
 
         root_run_id = f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         run_models = dict(profile.roles)
@@ -99,14 +125,30 @@ class Coordinator:
         total_sources = 0
 
         async with httpx.AsyncClient() as http_client:
-            conn_map = self._connectors or build_connector_map(client=http_client)
+            if self._connectors is not None:
+                conn_map = self._connectors
+            elif is_mock:
+                # Offline-safe mock mode: never hit external APIs when `--profile mock` runs without injected connectors
+                conn_map = {name: _OfflineNoOpConnector(name) for name in self.cfg.discovery.connectors}
+            else:
+                conn_map = build_connector_map(client=http_client)
+
+            pm_conn = conn_map.get("pubmed")
+            epmc_conn = conn_map.get("europepmc")
+            oa_conn = conn_map.get("openalex")
             subagent = AimSubAgent(
                 cfg=self.cfg,
                 gateway=gw,
                 connectors=conn_map,
                 artifact_store=self.artifact_store,
                 icite=ICiteConnector(client=http_client),
-                openalex=OpenAlexConnector(client=http_client),
+                openalex=oa_conn if isinstance(oa_conn, OpenAlexConnector) else OpenAlexConnector(client=http_client),
+                pubmed=pm_conn if isinstance(pm_conn, PubMedConnector) else PubMedConnector(client=http_client),
+                europepmc=(
+                    epmc_conn
+                    if isinstance(epmc_conn, EuropePMCConnector)
+                    else EuropePMCConnector(client=http_client)
+                ),
             )
 
             async def _run_leaf(aid: str) -> tuple[int, int]:
@@ -114,6 +156,7 @@ class Coordinator:
                     node = node_map[aid]
                     parent = node_map.get(node.parent_id) if node.parent_id else None
                     fb_items = self.broker.get_unconsumed_feedback(aim_id=aid)
+                    local_srcs = self.broker.get_kept_local_sources_for_aim(aid)
                     sub = await subagent.run_aim(
                         aim=node,
                         parent_aim=parent,
@@ -125,6 +168,7 @@ class Coordinator:
                         errors_ledger_text=errors_text,
                         model_override=model_override,
                         effort=eff,
+                        local_sources=local_srcs,
                     )
                     await self.broker.submit_discovery(sub)
                     self.broker.mark_feedback_consumed([f.feedback_id for f in fb_items], root_run_id)
@@ -166,6 +210,8 @@ class Coordinator:
             "leaf_aims_executed": leaf_ids,
             "parent_aims_rolled_up": parent_rollup_ids,
             "aim_diffs": [d.model_dump() for d in diffs],
+            "orphaned_aim_dirs": orphan_report,
+            "warnings": run_warnings,
             "sources_processed": total_sources,
             "verified_claims_added": total_claims,
             "completed_at": datetime.now(UTC).isoformat(),
@@ -200,6 +246,8 @@ class Coordinator:
             "sources_processed": total_sources,
             "verified_claims": total_claims,
             "critiques": critique_reviews,
+            "warnings": run_warnings,
+            "orphaned_aim_dirs": orphan_report,
         }
         self.broker.upsert_run(root_run)
 
@@ -212,6 +260,8 @@ class Coordinator:
             "compiled_wiki_pages": [str(p.relative_to(self.cfg.root)) for p in compiled_pages],
             "internal_critic_reviews": critique_reviews,
             "diogenes_reviews": critique_reviews,
+            "warnings": run_warnings,
+            "orphaned_aim_dirs": orphan_report,
         }
 
     async def rollup_only(

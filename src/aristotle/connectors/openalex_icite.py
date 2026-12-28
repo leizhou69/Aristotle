@@ -1,14 +1,17 @@
-"""OpenAlex and NIH iCite connectors for citation counts, RCR, and independent-group authorship graphs."""
+"""OpenAlex, NIH iCite, and multi-source citing-works aggregation for independent-group replication scoring."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
 
 from aristotle.connectors.base import (
     ConnectorResult,
+    deduplicate_citing_works,
     http_get_with_retry,
+    is_non_primary_publication_type,
     make_work_group_id,
     normalize_doi,
 )
@@ -16,6 +19,17 @@ from aristotle.domain.models import AuthorRef, InstitutionRef, SourceKind, Sourc
 
 OPENALEX_BASE = "https://api.openalex.org"
 ICITE_BASE = "https://icite.od.nih.gov/api/pubs"
+
+
+def _openalex_auth_params() -> dict[str, str]:
+    params: dict[str, str] = {}
+    mailto = os.environ.get("OPENALEX_MAILTO", "").strip()
+    if mailto:
+        params["mailto"] = mailto
+    api_key = os.environ.get("OPENALEX_API_KEY", "").strip()
+    if api_key:
+        params["api_key"] = api_key
+    return params
 
 
 def _reconstruct_openalex_abstract(inverted_index: dict[str, list[int]] | None) -> str:
@@ -39,9 +53,11 @@ def parse_openalex_work(work: dict[str, Any]) -> SourceRecord:
     pmcid_raw = str(ids.get("pmcid") or "")
     pmcid = pmcid_raw.rstrip("/").split("/")[-1] if pmcid_raw else None
 
-    wtype = str(work.get("type") or "").lower()
-    is_preprint = wtype == "preprint" or "posted-content" in wtype
-    is_review = wtype == "review"
+    wtype = str(work.get("type") or "").strip().lower()
+    wtype_crossref = str(work.get("type_crossref") or "").strip().lower()
+    pub_types = [t for t in dict.fromkeys([wtype, wtype_crossref]) if t]
+    is_preprint = wtype == "preprint" or "posted-content" in wtype or "posted-content" in wtype_crossref
+    is_review = is_non_primary_publication_type(pub_types)
     is_retracted = bool(work.get("is_retracted", False))
 
     authors: list[AuthorRef] = []
@@ -52,14 +68,19 @@ def parse_openalex_work(work: dict[str, Any]) -> SourceRecord:
             continue
         orcid_raw = str(au_obj.get("orcid") or "")
         orcid = orcid_raw.rstrip("/").split("/")[-1] if orcid_raw else None
-        insts = [
-            InstitutionRef(
-                name=str(inst.get("display_name") or ""),
-                ror_id=str(inst.get("ror") or "").rstrip("/").split("/")[-1] or None,
+        insts = []
+        for inst in auth.get("institutions") or []:
+            disp_name = str(inst.get("display_name") or "").strip()
+            if not disp_name:
+                continue
+            cc = str(inst.get("country_code") or "").strip().upper()
+            full_inst = f"{disp_name} ({cc})" if (cc and f"({cc})" not in disp_name) else disp_name
+            insts.append(
+                InstitutionRef(
+                    name=full_inst,
+                    ror_id=str(inst.get("ror") or "").rstrip("/").split("/")[-1] or None,
+                )
             )
-            for inst in (auth.get("institutions") or [])
-            if inst.get("display_name")
-        ]
         authors.append(AuthorRef(name=disp, orcid=orcid, institutions=insts))
 
     sid = f"pmid:{pmid}" if pmid else (f"doi:{doi}" if doi else f"openalex:{oa_id}")
@@ -86,7 +107,11 @@ def parse_openalex_work(work: dict[str, Any]) -> SourceRecord:
         is_peer_reviewed=not is_preprint,
         is_retracted=is_retracted,
         url=str(work.get("doi") or work.get("id") or ""),
-        raw_metadata={"cited_by_count": int(work.get("cited_by_count") or 0)},
+        raw_metadata={
+            "cited_by_count": int(work.get("cited_by_count") or 0),
+            "openalex_type": wtype,
+            "publication_types": pub_types,
+        },
     )
 
 
@@ -100,10 +125,11 @@ class OpenAlexConnector:
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient()
         try:
+            params: dict[str, Any] = {"search": query, "per-page": max_results, **_openalex_auth_params()}
             resp = await http_get_with_retry(
                 client,
                 f"{OPENALEX_BASE}/works",
-                params={"search": query, "per-page": max_results},
+                params=params,
             )
             works = resp.json().get("results", [])
             return ConnectorResult(sources=[parse_openalex_work(w) for w in works])
@@ -122,12 +148,25 @@ class OpenAlexConnector:
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient()
         try:
-            work_id = openalex_id_or_doi
-            if not work_id.startswith("W"):
+            auth_params = _openalex_auth_params()
+            work_id = openalex_id_or_doi.strip()
+            if work_id.startswith("pmid:"):
+                pmid_num = work_id.replace("pmid:", "").strip()
+                w_resp = await http_get_with_retry(
+                    client,
+                    f"{OPENALEX_BASE}/works/https://pubmed.ncbi.nlm.nih.gov/{pmid_num}",
+                    params=auth_params or None,
+                )
+                work_id = str(w_resp.json().get("id") or "").split("/")[-1]
+            elif not work_id.startswith("W"):
                 norm = normalize_doi(work_id)
                 if not norm:
                     return []
-                w_resp = await http_get_with_retry(client, f"{OPENALEX_BASE}/works/https://doi.org/{norm}")
+                w_resp = await http_get_with_retry(
+                    client,
+                    f"{OPENALEX_BASE}/works/https://doi.org/{norm}",
+                    params=auth_params or None,
+                )
                 work_id = str(w_resp.json().get("id") or "").split("/")[-1]
             if not work_id:
                 return []
@@ -138,6 +177,7 @@ class OpenAlexConnector:
                     "filter": f"cites:{work_id},type:article",
                     "per-page": max_citing,
                     "sort": "cited_by_count:desc",
+                    **auth_params,
                 },
             )
             return [parse_openalex_work(w) for w in c_resp.json().get("results", [])]
@@ -149,7 +189,7 @@ class OpenAlexConnector:
 
 
 class ICiteConnector:
-    """Fetches NIH Relative Citation Ratio (RCR) and field-normalized percentiles for PMIDs."""
+    """Fetches NIH Relative Citation Ratio (RCR), field-normalized percentiles, and `cited_by` PMIDs."""
 
     name = "icite"
 
@@ -163,26 +203,82 @@ class ICiteConnector:
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient()
         try:
-            resp = await http_get_with_retry(
-                client,
-                ICITE_BASE,
-                params={"pmids": ",".join(clean[:100]), "format": "json"},
-            )
-            data = resp.json().get("data", [])
             out: dict[str, dict[str, Any]] = {}
-            for row in data:
-                pmid_str = str(row.get("pmid") or "")
-                if pmid_str:
-                    out[pmid_str] = {
-                        "citation_count": int(row.get("citation_count") or 0),
-                        "citations_per_year": float(row.get("citations_per_year") or 0.0),
-                        "nih_rcr": row.get("relative_citation_ratio"),
-                        "nih_percentile": row.get("nih_percentile"),
-                        "is_research_article": bool(row.get("is_research_article", True)),
-                    }
+            for start in range(0, len(clean), 100):
+                batch = clean[start : start + 100]
+                resp = await http_get_with_retry(
+                    client,
+                    ICITE_BASE,
+                    params={"pmids": ",".join(batch), "format": "json"},
+                )
+                data = resp.json().get("data", [])
+                for row in data:
+                    pmid_str = str(row.get("pmid") or "").strip()
+                    if pmid_str:
+                        cited_by_raw = row.get("cited_by") or []
+                        cited_by = [str(p).strip() for p in cited_by_raw if str(p).strip()]
+                        out[pmid_str] = {
+                            "citation_count": int(row.get("citation_count") or 0),
+                            "citations_per_year": float(row.get("citations_per_year") or 0.0),
+                            "nih_rcr": row.get("relative_citation_ratio"),
+                            "nih_percentile": row.get("nih_percentile"),
+                            "is_research_article": bool(row.get("is_research_article", True)),
+                            "cited_by": cited_by,
+                        }
             return out
         except Exception:
             return {}
         finally:
             if owns_client:
                 await client.aclose()
+
+
+async def fetch_citing_works_multi_source(
+    source: SourceRecord,
+    *,
+    openalex: OpenAlexConnector | None = None,
+    pubmed: Any | None = None,
+    europepmc: Any | None = None,
+    icite_row: dict[str, Any] | None = None,
+    max_citing: int = 20,
+) -> list[SourceRecord]:
+    """Aggregate and deduplicate citing works from OpenAlex, NIH iCite + PubMed (efetch/elink), and Europe PMC.
+
+    An OpenAlex HTTP 429 or error never zeroes out citing works for PMID-bearing or Europe PMC-indexed sources.
+    """
+    gathered: list[SourceRecord] = []
+
+    # 1. OpenAlex (best for ML/CS venues & preprints when OPENALEX_MAILTO is configured)
+    if openalex is not None and (source.openalex_id or source.doi or source.pmid):
+        ref = source.openalex_id or source.doi or (f"pmid:{source.pmid}" if source.pmid else "")
+        if ref:
+            try:
+                oa_works = await openalex.fetch_citing_works(ref, max_citing=max_citing)
+                gathered.extend(oa_works)
+            except Exception:
+                pass
+
+    # 2. NIH iCite `cited_by` PMIDs -> PubMed `efetch` (with NCBI `elink` fallback)
+    if pubmed is not None and source.pmid:
+        cited_by_pmids = list((icite_row or {}).get("cited_by") or [])
+        try:
+            pm_works = await pubmed.fetch_citing_works(
+                source.pmid,
+                cited_by_pmids=cited_by_pmids or None,
+                max_citing=max_citing,
+            )
+            gathered.extend(pm_works)
+        except Exception:
+            pass
+
+    # 3. Europe PMC citations API (covers both PubMed MED and bioRxiv/medRxiv PPR preprints)
+    if europepmc is not None and (
+        source.pmid or source.doi or source.raw_metadata.get("epmc_id")
+    ):
+        try:
+            epmc_works = await europepmc.fetch_citing_works(source, max_citing=max_citing)
+            gathered.extend(epmc_works)
+        except Exception:
+            pass
+
+    return deduplicate_citing_works(gathered)

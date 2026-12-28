@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from aristotle.aims import ensure_aim_folder_tree, load_aims_file
+from aristotle.aims import ensure_aim_folder_tree, find_orphaned_aim_dirs, load_aims_file
 from aristotle.config import WorkspaceConfig, load_workspace_config
 from aristotle.domain.models import SourceRecord
 from aristotle.quality import verify_quote_against_source
@@ -113,10 +113,16 @@ def lint_workspace(cfg: WorkspaceConfig, broker: RepositoryBroker) -> dict[str, 
     sources_map = broker.get_sources_map()
 
     missing_folders: list[str] = []
+    folder_paths: dict[str, Path] = {}
     for n in nodes:
         folder = cfg.raw_aims_dir.joinpath(*n.rel_folder_parts(node_map))
+        folder_paths[n.aim_id] = folder
         if not (folder / f"{n.slug}_summary.md").is_file():
             missing_folders.append(n.aim_id)
+    orphaned_dirs = [
+        str(p.relative_to(cfg.raw_aims_dir))
+        for p in find_orphaned_aim_dirs(cfg.raw_aims_dir, folder_paths)
+    ]
 
     retracted_claims: list[str] = []
     broken_quotes: list[str] = []
@@ -152,7 +158,8 @@ def lint_workspace(cfg: WorkspaceConfig, broker: RepositoryBroker) -> dict[str, 
         "aims_count": len(nodes),
         "checked_claims": checked_claims,
         "missing_aim_summaries": missing_folders,
+        "orphaned_aim_dirs": orphaned_dirs,
         "retracted_claim_warnings": retracted_claims,
         "broken_quotes": broken_quotes,
-        "clean": not (missing_folders or retracted_claims or broken_quotes),
+        "clean": not (missing_folders or orphaned_dirs or retracted_claims or broken_quotes),
     }

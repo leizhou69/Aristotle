@@ -10,6 +10,7 @@ import httpx
 from aristotle.connectors.base import (
     ConnectorResult,
     http_get_with_retry,
+    is_non_primary_publication_type,
     make_work_group_id,
     normalize_doi,
 )
@@ -44,18 +45,118 @@ class PubMedConnector:
             if not pmids:
                 return ConnectorResult()
 
-            efetch_params: dict[str, str] = {
-                "db": "pubmed",
-                "id": ",".join(pmids),
-                "retmode": "xml",
-            }
-            if api_key:
-                efetch_params["api_key"] = api_key
-            f_resp = await http_get_with_retry(client, f"{EUTILS_BASE}/efetch.fcgi", params=efetch_params)
-            sources = parse_pubmed_xml(f_resp.text)
+            sources = await self.fetch_by_pmids(pmids, client=client)
             return ConnectorResult(sources=sources)
         except Exception as exc:
             return ConnectorResult(error=f"PubMed error: {exc}")
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def fetch_by_pmids(
+        self,
+        pmids: list[str],
+        client: httpx.AsyncClient | None = None,
+    ) -> list[SourceRecord]:
+        """Batch-fetch PubMed metadata (title, authors, affiliations, publication types, abstract) via `efetch`."""
+        clean = list(dict.fromkeys(str(p).replace("pmid:", "").strip() for p in pmids if str(p).strip()))
+        if not clean:
+            return []
+        api_key = os.environ.get("NCBI_API_KEY")
+        owns_client = client is None and self._external_client is None
+        http_client = client or self._external_client or httpx.AsyncClient()
+        out: list[SourceRecord] = []
+        try:
+            for start in range(0, len(clean), 100):
+                batch = clean[start : start + 100]
+                efetch_params: dict[str, str] = {
+                    "db": "pubmed",
+                    "id": ",".join(batch),
+                    "retmode": "xml",
+                }
+                if api_key:
+                    efetch_params["api_key"] = api_key
+                f_resp = await http_get_with_retry(
+                    http_client,
+                    f"{EUTILS_BASE}/efetch.fcgi",
+                    params=efetch_params,
+                )
+                out.extend(parse_pubmed_xml(f_resp.text))
+            return out
+        except Exception:
+            return out
+        finally:
+            if owns_client:
+                await http_client.aclose()
+
+    async def fetch_citing_pmids_elink(
+        self,
+        pmid: str,
+        max_citing: int = 20,
+        client: httpx.AsyncClient | None = None,
+    ) -> list[str]:
+        """Retrieve citing PMIDs via NCBI E-utilities `elink` (`pubmed_pubmed_citedin`)."""
+        clean_pmid = str(pmid).replace("pmid:", "").strip()
+        if not clean_pmid:
+            return []
+        api_key = os.environ.get("NCBI_API_KEY")
+        owns_client = client is None and self._external_client is None
+        http_client = client or self._external_client or httpx.AsyncClient()
+        try:
+            params: dict[str, str] = {
+                "dbfrom": "pubmed",
+                "linkname": "pubmed_pubmed_citedin",
+                "id": clean_pmid,
+                "retmode": "json",
+            }
+            if api_key:
+                params["api_key"] = api_key
+            resp = await http_get_with_retry(http_client, f"{EUTILS_BASE}/elink.fcgi", params=params)
+            data = resp.json()
+            pmids: list[str] = []
+            for ls in data.get("linksets") or []:
+                for ldb in ls.get("linksetdbs") or []:
+                    if ldb.get("linkname") == "pubmed_pubmed_citedin":
+                        for link in ldb.get("links") or []:
+                            val = str(link).strip()
+                            if val and val != clean_pmid:
+                                pmids.append(val)
+            return list(dict.fromkeys(pmids))[:max_citing]
+        except Exception:
+            return []
+        finally:
+            if owns_client:
+                await http_client.aclose()
+
+    async def fetch_citing_works(
+        self,
+        pmid: str,
+        cited_by_pmids: list[str] | None = None,
+        max_citing: int = 20,
+    ) -> list[SourceRecord]:
+        """Fetch citing PubMed works using NIH iCite `cited_by` PMIDs (or NCBI `elink` fallback) + PubMed `efetch`."""
+        clean_pmid = str(pmid).replace("pmid:", "").strip()
+        if not clean_pmid:
+            return []
+        owns_client = self._external_client is None
+        client = self._external_client or httpx.AsyncClient()
+        try:
+            target_pmids = [
+                str(p).replace("pmid:", "").strip()
+                for p in (cited_by_pmids or [])
+                if str(p).replace("pmid:", "").strip() and str(p).replace("pmid:", "").strip() != clean_pmid
+            ]
+            if not target_pmids:
+                target_pmids = await self.fetch_citing_pmids_elink(
+                    clean_pmid,
+                    max_citing=max_citing,
+                    client=client,
+                )
+            if not target_pmids:
+                return []
+            return await self.fetch_by_pmids(target_pmids[:max_citing], client=client)
+        except Exception:
+            return []
         finally:
             if owns_client:
                 await client.aclose()
@@ -98,10 +199,11 @@ def parse_pubmed_xml(xml_text: str) -> list[SourceRecord]:
         pub_types = [
             (pt.text or "").strip().lower()
             for pt in article.findall(".//PublicationTypeList/PublicationType")
+            if (pt.text or "").strip()
         ]
         is_retracted = any("retracted" in pt or "retraction" in pt for pt in pub_types)
         is_preprint = any("preprint" in pt for pt in pub_types)
-        is_review = any(pt == "review" or "systematic review" in pt for pt in pub_types)
+        is_review = is_non_primary_publication_type(pub_types)
 
         kind = (
             SourceKind.PREPRINT

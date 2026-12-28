@@ -11,13 +11,17 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from aristotle.artifacts.store import ArtifactStore, serialize_evidence_card
+from aristotle.artifacts.store import ArtifactStore, extract_pdf_text, serialize_evidence_card
 from aristotle.config import ModelProfile, WorkspaceConfig
 from aristotle.connectors import (
+    EuropePMCConnector,
     ICiteConnector,
     OpenAlexConnector,
+    PubMedConnector,
     SourceConnector,
+    fetch_citing_works_multi_source,
 )
+from aristotle.connectors.base import normalize_doi
 from aristotle.domain.models import (
     AimNode,
     ArtifactRecord,
@@ -27,6 +31,7 @@ from aristotle.domain.models import (
     EvidenceStance,
     FeedbackRecord,
     SequenceRecord,
+    SourceKind,
     SourceQuality,
     SourceRecord,
     StructureRecord,
@@ -35,8 +40,10 @@ from aristotle.models.gateway import ModelGateway
 from aristotle.quality import (
     assign_evidence_tier,
     evaluate_source_quality,
+    is_review_or_editorial_source,
     verify_quote_against_source,
 )
+from aristotle.store.repository import claims_are_near_duplicate
 
 
 class PlannedQuery(BaseModel):
@@ -61,6 +68,152 @@ class ExtractionOutput(BaseModel):
     open_questions: list[str] = Field(default_factory=list)
 
 
+_CHUNK_SPLIT_RE = re.compile(r"(?=\[(?:Page\s+\d+|Section:|Table:))")
+_REF_SECTION_RE = re.compile(
+    r"\[(?:Page\s+\d+\s*\|\s*)?Section:\s*(?:References|Bibliography|Acknowledgements?)\]",
+    re.IGNORECASE,
+)
+_QUANT_SIGNAL_RE = re.compile(
+    r"\b(?:PDB|RMSD|IC50|IC_50|Kd|K_d|KD|EC50|Ki|SPR|BLI|ITC|nM|uM|μM|hit rate|"
+    r"co-crystal|crystal structure|cryo-EM|macrocycl|cycliz|thioether|lactam|disulfide|"
+    r"scrambled|negative control|non-binder|inactive|Table\s+\d|sequence|peptide|"
+    r"synthesized by|purchased from|custom peptide|purity|HPLC|GenScript|WuXi|Bachem|"
+    r"CPC Scientific|Peptide 2\.0|LifeTein|AnaSpec|Mimotopes|CSBio|AmbioPharm|PolyPeptide|"
+    r"Bio-Synthesis|PeptideSynthetics|JPT)\b",
+    re.IGNORECASE,
+)
+
+_AFFIL_EXCLUDE_TRIGGER_RE = re.compile(
+    r"\b(?:corresponding\s+author|author|institution|affiliation)\b",
+    re.IGNORECASE,
+)
+_CHINA_EXCLUDE_TRIGGER_RE = re.compile(
+    r"\b(?:china|chinese|p\.?\s*r\.?\s*china|people'?s\s+republic\s+of\s+china)\b",
+    re.IGNORECASE,
+)
+_CHINA_AFFIL_MATCH_RE = re.compile(
+    r"(?:\bchina\b|\bp\.?\s*r\.?\s*china\b|people'?s\s+republic\s+of\s+china|\(cn\)|\.cn\b)",
+    re.IGNORECASE,
+)
+
+
+def format_source_affiliations(src: SourceRecord) -> dict[str, Any]:
+    """Summarize author names and institutional affiliations (highlighting corresponding/senior author)."""
+    if not src.authors:
+        return {"author_count": 0, "corresponding_or_last_author": "", "corresponding_or_last_affiliations": [], "all_affiliations": []}
+
+    all_affs: list[str] = []
+    corresp_authors: list[str] = []
+    corresp_affs: list[str] = []
+
+    for au in src.authors:
+        au_affs = [inst.name.strip() for inst in au.institutions if inst.name and inst.name.strip()]
+        for a in au_affs:
+            if a not in all_affs:
+                all_affs.append(a)
+        if any(tok in a.lower() for a in au_affs for tok in ("@", "electronic address", "correspond")):
+            corresp_authors.append(au.name)
+            for a in au_affs:
+                if a not in corresp_affs:
+                    corresp_affs.append(a)
+
+    last_au = src.authors[-1]
+    last_affs = [inst.name.strip() for inst in last_au.institutions if inst.name and inst.name.strip()]
+    primary_corresp_names = corresp_authors if corresp_authors else [last_au.name]
+    primary_corresp_affs = corresp_affs if corresp_affs else last_affs
+
+    return {
+        "author_count": len(src.authors),
+        "first_author": src.authors[0].name,
+        "corresponding_or_last_author": ", ".join(primary_corresp_names[:3]),
+        "corresponding_or_last_affiliations": primary_corresp_affs[:4],
+        "all_affiliations": all_affs[:10],
+    }
+
+
+def source_matches_affiliation_exclusion(src: SourceRecord, excludes: list[str]) -> bool:
+    """Return True if `src` violates an explicit author/institution affiliation `Exclude:` rule."""
+    if not excludes:
+        return False
+    joined_excl = " ; ".join(excludes)
+    if not _AFFIL_EXCLUDE_TRIGGER_RE.search(joined_excl):
+        return False
+
+    if _CHINA_EXCLUDE_TRIGGER_RE.search(joined_excl):
+        info = format_source_affiliations(src)
+        target_affs = info["corresponding_or_last_affiliations"] or info["all_affiliations"]
+        if any(_CHINA_AFFIL_MATCH_RE.search(a) for a in target_affs):
+            return True
+    return False
+
+
+def select_fulltext_for_extraction(
+    full_text: str,
+    aim: AimNode,
+    max_chars: int = 32000,
+) -> str:
+    """Select high-signal verbatim page/section chunks from `full_text` within `max_chars` without mutating text."""
+    if not full_text:
+        return ""
+    if len(full_text) <= max_chars:
+        return full_text
+
+    chunks = [c for c in _CHUNK_SPLIT_RE.split(full_text) if c.strip()]
+    if len(chunks) <= 1:
+        return full_text[:max_chars]
+
+    # Filter out pure reference/bibliography tail chunks
+    filtered: list[tuple[int, str]] = []
+    for idx, ch in enumerate(chunks):
+        header_line = ch.splitlines()[0] if ch.splitlines() else ""
+        if _REF_SECTION_RE.search(header_line):
+            continue
+        filtered.append((idx, ch))
+    if not filtered:
+        filtered = list(enumerate(chunks))
+
+    aim_terms = {
+        tok.lower()
+        for tok in re.findall(
+            r"[A-Za-z0-9_+-]{3,}",
+            f"{aim.title} {aim.question} {' '.join(aim.scope_hints.include)}",
+        )
+    }
+
+    scored: list[tuple[float, int, str]] = []
+    for pos, (orig_idx, ch) in enumerate(filtered):
+        low = ch.lower()
+        header = ch.splitlines()[0].lower() if ch.splitlines() else ""
+        score = 0.0
+        if pos == 0:
+            score += 50.0  # Always anchor with opening page/abstract
+        if "author affiliation" in header:
+            score += 45.0  # Preserve affiliation provenance block
+        if any(k in header for k in ("result", "table", "method", "material", "experimental", "abstract", "discussion")):
+            score += 14.0
+        quant_hits = len(_QUANT_SIGNAL_RE.findall(ch))
+        score += min(quant_hits * 1.5, 30.0)
+        if aim_terms:
+            term_hits = sum(1 for t in aim_terms if t in low)
+            score += min(term_hits * 1.2, 24.0)
+        scored.append((score, orig_idx, ch))
+
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    chosen: list[tuple[int, str]] = []
+    used_chars = 0
+    for _score, orig_idx, ch in scored:
+        if used_chars + len(ch) + 2 <= max_chars:
+            chosen.append((orig_idx, ch))
+            used_chars += len(ch) + 2
+        elif not chosen:
+            chosen.append((orig_idx, ch[:max_chars]))
+            used_chars = max_chars
+            break
+
+    chosen.sort(key=lambda t: t[0])
+    return "\n\n".join(ch for _, ch in chosen)
+
+
 class AimSubAgent:
     """Executes bounded, verifiable knowledge discovery inside a single Aim/Sub-Aim folder."""
 
@@ -72,13 +225,20 @@ class AimSubAgent:
         artifact_store: ArtifactStore,
         icite: ICiteConnector | None = None,
         openalex: OpenAlexConnector | None = None,
+        pubmed: PubMedConnector | None = None,
+        europepmc: EuropePMCConnector | None = None,
     ) -> None:
         self.cfg = cfg
         self.gateway = gateway
         self.connectors = connectors
         self.artifact_store = artifact_store
         self.icite = icite or ICiteConnector()
-        self.openalex = openalex or OpenAlexConnector()
+        oa_conn = connectors.get("openalex")
+        pm_conn = connectors.get("pubmed")
+        epmc_conn = connectors.get("europepmc")
+        self.openalex = openalex or (oa_conn if isinstance(oa_conn, OpenAlexConnector) else OpenAlexConnector())
+        self.pubmed = pubmed or (pm_conn if isinstance(pm_conn, PubMedConnector) else None)
+        self.europepmc = europepmc or (epmc_conn if isinstance(epmc_conn, EuropePMCConnector) else None)
 
     async def run_aim(
         self,
@@ -92,9 +252,11 @@ class AimSubAgent:
         errors_ledger_text: str,
         model_override: str | None = None,
         effort: str | None = None,
+        local_sources: list[SourceRecord] | None = None,
     ) -> DiscoverySubmission:
         planner_model = profile.model_for_role("planner", override=model_override)
         extractor_model = profile.model_for_role("extractor", override=model_override)
+        is_mock = planner_model.startswith("mock") or extractor_model.startswith("mock")
         eff = effort if effort is not None else profile.effort
         max_tok = profile.structured_max_tokens
         models_used = {"planner": planner_model, "extractor": extractor_model}
@@ -128,7 +290,7 @@ class AimSubAgent:
             f"SCOPE_INCLUDE: {', '.join(aim.scope_hints.include)}\n"
             f"SCOPE_EXCLUDE: {', '.join(aim.scope_hints.exclude)}\n"
             f"BODY:\n{aim.body}\n\n"
-            f"STANDING_ERRORS_TO_AVOID:\n{errors_ledger_text[:2000]}\n\n"
+            f"STANDING_ERRORS_TO_AVOID:\n{errors_ledger_text[-6000:]}\n\n"
             f"RECENT_FEEDBACK:\n{fb_txt}\n\n"
             f"PRIOR_SUMMARY:\n{prior_summary[:3000]}"
         )
@@ -176,72 +338,257 @@ class AimSubAgent:
                     s = lst[idx_in_q]
                     sources_by_id.setdefault(s.source_id, s)
 
-        all_sources = list(sources_by_id.values())
+        # 2.5 Inject kept local artifacts tagged to this Aim (PDFs / full-text notes) at top priority
+        priority_source_ids: list[str] = []
+        prepared_locals: list[SourceRecord] = []
+        for lsrc in local_sources or []:
+            hydrated = lsrc
+            if not hydrated.full_text:
+                rel_p = str(hydrated.raw_metadata.get("artifact_rel_path") or "")
+                art_kind = str(hydrated.raw_metadata.get("artifact_kind") or "")
+                if rel_p and art_kind == "pdf":
+                    pdf_file = self.artifact_store.resolve_path(rel_p)
+                    if pdf_file.is_file():
+                        extracted_txt = extract_pdf_text(pdf_file)
+                        if extracted_txt:
+                            hydrated = hydrated.model_copy(update={"full_text": extracted_txt})
+            prepared_locals.append(hydrated)
 
-        # 3. Assess citation metrics & independent-group replication
+        # Optionally hydrate PubMed metadata for local PDFs carrying a PMID (in live runs)
+        local_pmids_to_hydrate = [
+            ls.pmid
+            for ls in prepared_locals
+            if ls.pmid and not ls.authors and not is_mock and self.pubmed is not None
+        ]
+        pubmed_hydrated_map: dict[str, SourceRecord] = {}
+        if local_pmids_to_hydrate and self.pubmed is not None:
+            for pm_rec in await self.pubmed.fetch_by_pmids([p for p in local_pmids_to_hydrate if p]):
+                if pm_rec.pmid:
+                    pubmed_hydrated_map[pm_rec.pmid] = pm_rec
+
+        for lsrc in prepared_locals:
+            # Check if an identical paper (by PMID or DOI) was already discovered online; if so, attach PDF full_text to it!
+            matched_sid: str | None = None
+            l_doi = normalize_doi(lsrc.doi)
+            for sid, existing in sources_by_id.items():
+                if (lsrc.pmid and existing.pmid and lsrc.pmid == existing.pmid) or (
+                    l_doi and normalize_doi(existing.doi) == l_doi
+                ):
+                    matched_sid = sid
+                    break
+
+            if matched_sid is not None:
+                existing = sources_by_id[matched_sid]
+                if lsrc.full_text and len(lsrc.full_text) > len(existing.full_text):
+                    sources_by_id[matched_sid] = existing.model_copy(
+                        update={
+                            "full_text": lsrc.full_text,
+                            "fulltext_artifact_id": lsrc.fulltext_artifact_id or existing.fulltext_artifact_id,
+                            "raw_metadata": {
+                                **existing.raw_metadata,
+                                "local_pdf_artifact_id": lsrc.fulltext_artifact_id,
+                                "local_pdf_filename": lsrc.raw_metadata.get("artifact_filename"),
+                            },
+                        }
+                    )
+                if matched_sid not in priority_source_ids:
+                    priority_source_ids.append(matched_sid)
+            else:
+                # Hydrate with PubMed metadata if available
+                if lsrc.pmid and lsrc.pmid in pubmed_hydrated_map:
+                    pm_rec = pubmed_hydrated_map[lsrc.pmid]
+                    lsrc = pm_rec.model_copy(
+                        update={
+                            "full_text": lsrc.full_text,
+                            "fulltext_artifact_id": lsrc.fulltext_artifact_id,
+                            "raw_metadata": {
+                                **pm_rec.raw_metadata,
+                                "local_pdf_artifact_id": lsrc.fulltext_artifact_id,
+                                "local_pdf_filename": lsrc.raw_metadata.get("artifact_filename"),
+                                "note": lsrc.raw_metadata.get("note", ""),
+                            },
+                        }
+                    )
+                sources_by_id[lsrc.source_id] = lsrc
+                if lsrc.source_id not in priority_source_ids:
+                    priority_source_ids.append(lsrc.source_id)
+
+        # Place priority local-PDF-backed sources first, followed by discovered sources
+        ordered_ids = [
+            *priority_source_ids,
+            *(sid for sid in sources_by_id if sid not in priority_source_ids),
+        ]
+        all_sources = [sources_by_id[sid] for sid in ordered_ids]
+
+        # 3. Assess citation metrics & multi-source independent-group replication
         pmids = [s.pmid for s in all_sources if s.pmid]
-        icite_map = await self.icite.fetch_metrics([p for p in pmids if p]) if pmids and not planner_model.startswith("mock") else {}
+        icite_map = (
+            await self.icite.fetch_metrics([p for p in pmids if p])
+            if pmids and not is_mock
+            else {}
+        )
 
         qualities: dict[str, SourceQuality] = {}
-        for idx, src in enumerate(all_sources):
+        citing_budget = max(self.cfg.discovery.max_extract_per_aim, 8)
+        citing_inspected = 0
+        for src in all_sources:
+            ic_row = icite_map.get(src.pmid or "")
             citing_works: list[SourceRecord] = []
-            if (
-                idx < 5
+            eligible_for_citing = (
+                citing_inspected < citing_budget
+                and not is_mock
                 and src.is_peer_reviewed
-                and (src.openalex_id or src.doi)
-                and not planner_model.startswith("mock")
-            ):
-                ref = src.openalex_id or src.doi or ""
-                citing_works = await self.openalex.fetch_citing_works(
-                    ref,
+                and not src.is_retracted
+                and src.kind not in (SourceKind.UNIPROT, SourceKind.PDB, SourceKind.NCBI_RECORD, SourceKind.PREPRINT, SourceKind.REVIEW)
+                and not is_review_or_editorial_source(src, icite_row=ic_row)
+                and bool(src.pmid or src.openalex_id or src.doi)
+            )
+            if eligible_for_citing:
+                citing_inspected += 1
+                citing_works = await fetch_citing_works_multi_source(
+                    src,
+                    openalex=self.openalex,
+                    pubmed=self.pubmed,
+                    europepmc=self.europepmc,
+                    icite_row=ic_row,
                     max_citing=self.cfg.quality.max_citing_papers_inspected,
                 )
-            ic_row = icite_map.get(src.pmid or "")
             qualities[src.source_id] = evaluate_source_quality(
                 source=src,
                 citing_works=citing_works,
                 icite_row=ic_row,
             )
 
+        # 3.5 Hydrate missing author affiliations when Aim has an affiliation exclusion, filter excluded sources,
+        # and fetch PMC / Europe PMC open-access full-text XML for top-ranked candidate papers lacking full_text
+        has_affil_exclude = bool(
+            aim.scope_hints.exclude
+            and _AFFIL_EXCLUDE_TRIGGER_RE.search(" ; ".join(aim.scope_hints.exclude))
+        )
+        if has_affil_exclude and not is_mock and self.pubmed is not None:
+            missing_aff_pmids = [
+                s.pmid
+                for s in all_sources[: max(self.cfg.discovery.max_extract_per_aim * 3, 24)]
+                if s.pmid and not any(au.institutions for au in s.authors)
+            ]
+            if missing_aff_pmids:
+                pm_hydrated = await self.pubmed.fetch_by_pmids([p for p in missing_aff_pmids if p])
+                pm_by_pmid = {r.pmid: r for r in pm_hydrated if r.pmid}
+                for sid, s in list(sources_by_id.items()):
+                    if s.pmid and s.pmid in pm_by_pmid and not any(au.institutions for au in s.authors):
+                        pm_r = pm_by_pmid[s.pmid]
+                        if any(au.institutions for au in pm_r.authors):
+                            sources_by_id[sid] = s.model_copy(update={"authors": pm_r.authors})
+                all_sources = [sources_by_id[sid] for sid in ordered_ids]
+
+        candidate_sources = [
+            s
+            for s in all_sources
+            if not s.is_retracted and not source_matches_affiliation_exclusion(s, aim.scope_hints.exclude)
+        ][: self.cfg.discovery.max_extract_per_aim]
+        if not is_mock and self.europepmc is not None:
+            oa_fetched = 0
+            max_oa_fulltext = 6
+            for i, src in enumerate(candidate_sources):
+                if oa_fetched >= max_oa_fulltext:
+                    break
+                if src.full_text or not src.pmcid:
+                    continue
+                xml_txt = await self.europepmc.fetch_fulltext_xml(src.pmcid)
+                if xml_txt:
+                    updated = src.model_copy(
+                        update={
+                            "full_text": xml_txt,
+                            "raw_metadata": {**src.raw_metadata, "oa_fulltext_source": "europepmc_jats"},
+                        }
+                    )
+                    candidate_sources[i] = updated
+                    sources_by_id[src.source_id] = updated
+                    oa_fetched += 1
+            all_sources = [sources_by_id[sid] for sid in ordered_ids]
+
         # 4. Extract atomic claims with exact quotes & mechanically verify them
         verified_claims: list[ClaimRecord] = []
         open_questions: list[str] = []
-        candidate_sources = [s for s in all_sources if not s.is_retracted][: self.cfg.discovery.max_extract_per_aim]
 
         if candidate_sources:
-            sources_payload = [
-                {
-                    "source_id": s.source_id,
-                    "title": s.title,
-                    "abstract": s.abstract[:2500],
-                    "full_text": s.full_text[:2000],
-                }
-                for s in candidate_sources
-            ]
             ext_sys = (
                 "You are an Aristotle scientific evidence extractor. "
-                "Extract concise, atomic scientific statements strictly supported by exact verbatim quotes from SOURCES_JSON. "
-                "Never extrapolate beyond what the quote explicitly states. Honor exclusions and standing errors."
+                "Extract concise, atomic scientific statements strictly supported by exact verbatim quotes from `abstract` or `full_text` in SOURCES_JSON. "
+                "Never extrapolate beyond what the quote explicitly states. Honor exclusions and standing errors strictly, "
+                "including author/institution affiliation exclusions using `authors_affiliations` on each source (never extract "
+                "from sources violating an `EXCLUDE` rule, and state corresponding-author country/institution in `statement` only when shown "
+                "in `authors_affiliations` or `full_text`). "
+                "When `full_text` is provided (from local PDFs or PMC/Europe PMC full-text XML), extract concrete experimental "
+                "details with verbatim quotes and exact page/section locators (e.g. `Page 4 | Section: Results` or `Section: Methods`): "
+                "exact PDB IDs, peptide sequences, cyclization chemistries/topologies, per-target experimental hit rates, "
+                "quantitative Kd/IC50/EC50 values and assay methods (SPR/BLI/ITC), structural RMSDs, negative/inactive controls, "
+                "and custom peptide synthesis service providers named in Materials/Methods."
             )
-            ext_user = (
-                f"AIM: {aim.aim_id} — {aim.title}\n"
-                f"QUESTION: {aim.question}\n"
-                f"EXCLUDE: {', '.join(aim.scope_hints.exclude)}\n"
-                f"FEEDBACK:\n{fb_txt}\n\n"
-                f"SOURCES_JSON:\n{json.dumps(sources_payload, ensure_ascii=False)}"
-            )
-            ext_out = await self.gateway.complete_structured(
-                system=ext_sys,
-                user=ext_user,
-                schema=ExtractionOutput,
-                model=extractor_model,
-                effort=eff,
-                max_tokens=max_tok,
-                api_base=profile.api_base,
-            )
-            open_questions = ext_out.open_questions
 
-            for raw_c in ext_out.claims:
+            fulltext_batch_sources = [s for s in candidate_sources if len(s.full_text.strip()) >= 400]
+            abstract_batch_sources = [s for s in candidate_sources if len(s.full_text.strip()) < 400]
+
+            extraction_batches: list[list[dict[str, Any]]] = []
+            # Process full-text papers in small batches (up to 2 per call) with rich verbatim text budgets
+            for start in range(0, len(fulltext_batch_sources), 2):
+                grp = fulltext_batch_sources[start : start + 2]
+                extraction_batches.append(
+                    [
+                        {
+                            "source_id": s.source_id,
+                            "title": s.title,
+                            "venue": s.venue,
+                            "pub_year": s.pub_year,
+                            "authors_affiliations": format_source_affiliations(s),
+                            "abstract": s.abstract[:2500],
+                            "full_text": select_fulltext_for_extraction(s.full_text, aim, max_chars=32000),
+                        }
+                        for s in grp
+                    ]
+                )
+
+            if abstract_batch_sources:
+                extraction_batches.append(
+                    [
+                        {
+                            "source_id": s.source_id,
+                            "title": s.title,
+                            "venue": s.venue,
+                            "pub_year": s.pub_year,
+                            "authors_affiliations": format_source_affiliations(s),
+                            "abstract": s.abstract[:2500],
+                            "full_text": s.full_text[:2000],
+                        }
+                        for s in abstract_batch_sources
+                    ]
+                )
+
+            raw_claims_all: list[RawClaimExtraction] = []
+            for payload in extraction_batches:
+                ext_user = (
+                    f"AIM: {aim.aim_id} — {aim.title}\n"
+                    f"QUESTION: {aim.question}\n"
+                    f"EXCLUDE: {', '.join(aim.scope_hints.exclude)}\n"
+                    f"FEEDBACK:\n{fb_txt}\n\n"
+                    f"SOURCES_JSON:\n{json.dumps(payload, ensure_ascii=False)}"
+                )
+                ext_out = await self.gateway.complete_structured(
+                    system=ext_sys,
+                    user=ext_user,
+                    schema=ExtractionOutput,
+                    model=extractor_model,
+                    effort=eff,
+                    max_tokens=max_tok,
+                    api_base=profile.api_base,
+                )
+                raw_claims_all.extend(ext_out.claims)
+                for oq in ext_out.open_questions:
+                    if oq and oq not in open_questions:
+                        open_questions.append(oq)
+
+            seen_claims_by_src: dict[str, list[tuple[str, str]]] = {}
+            for raw_c in raw_claims_all:
                 src = sources_by_id.get(raw_c.source_id)
                 if src is None:
                     continue
@@ -252,6 +599,14 @@ class AimSubAgent:
                 )
                 if not ok:
                     continue
+                prior_pairs = seen_claims_by_src.setdefault(src.source_id, [])
+                if any(
+                    claims_are_near_duplicate(raw_c.statement, raw_c.quote, p_stmt, p_quote)
+                    for p_stmt, p_quote in prior_pairs
+                ):
+                    continue
+                prior_pairs.append((raw_c.statement, raw_c.quote))
+
                 qual = qualities[src.source_id]
                 tier = assign_evidence_tier(
                     primary_source=src,

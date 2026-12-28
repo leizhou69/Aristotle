@@ -107,7 +107,7 @@ class RollUpAgent:
         roll_user = (
             f"PARENT_AIM: {parent.aim_id} — {parent.title}\n"
             f"QUESTION: {parent.question}\n"
-            f"STANDING_ERRORS_TO_AVOID:\n{errors_ledger_text[:1500]}\n\n"
+            f"STANDING_ERRORS_TO_AVOID:\n{errors_ledger_text[-6000:]}\n\n"
             + "\n\n".join(child_blocks)
             + ("\n\nINSPECTED_EVIDENCE:\n" + "\n\n".join(inspected_blobs) if inspected_blobs else "")
         )

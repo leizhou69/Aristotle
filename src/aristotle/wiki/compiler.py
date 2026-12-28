@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from aristotle.aims import load_aims_file
+from aristotle.aims import ensure_aim_folder_tree, load_aims_file, prune_orphaned_aim_dirs
 from aristotle.config import WorkspaceConfig
 from aristotle.domain.models import AimNode, ClaimRecord, EvidenceTier, FeedbackRecord, RunRecord
 from aristotle.models.gateway import ModelGateway
@@ -124,6 +124,44 @@ def collect_workspace_feedback(cfg: WorkspaceConfig, broker: RepositoryBroker) -
     return collected
 
 
+def _extract_rollup_sections(summary_path: Path) -> dict[str, str]:
+    """Extract parent roll-up narrative sections from a `raw/aims/.../*_summary.md` file."""
+    if not summary_path.is_file():
+        return {}
+    raw = summary_path.read_text(encoding="utf-8")
+    # Strip YAML frontmatter if present
+    body = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", raw, count=1, flags=re.DOTALL)
+
+    target_headings = (
+        "Synthesis Across Sub-Aims",
+        "Cross-Aim Contradictions",
+        "Open Questions",
+    )
+    sections: dict[str, str] = {}
+    current: str | None = None
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if current in target_headings:
+            content = "\n".join(buf).strip()
+            if content:
+                sections[current] = content
+
+    for line in body.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            _flush()
+            current = m.group(1).strip()
+            buf = []
+        elif current is not None:
+            buf.append(line)
+    _flush()
+
+    if "Synthesis Across Sub-Aims" not in sections:
+        return {}
+    return sections
+
+
 def _infer_aim_from_path(path: Path) -> str | None:
     stem = path.stem.replace("_summary", "")
     m = re.match(r"^(A\d+(?:\.\d+)*)", stem)
@@ -150,7 +188,12 @@ class WikiCompiler:
         model_override: str | None = None,
     ) -> list[Path]:
         collect_workspace_feedback(self.cfg, self.broker)
+        self.broker.deduplicate_active_claims(aim_id=scope_aim_id)
+        self.broker.sync_review_tiers()
         nodes, node_map = load_aims_file(self.cfg.aims_path, write_missing_ids=False)
+        if self.cfg.raw_aims_dir.is_dir():
+            folder_paths = ensure_aim_folder_tree(self.cfg.raw_aims_dir, nodes, node_map)
+            prune_orphaned_aim_dirs(self.cfg.raw_aims_dir, folder_paths)
         profile = self.cfg.get_profile(profile_name)
         wiki_model = profile.model_for_role("wiki_compiler", override=model_override)
 
@@ -186,6 +229,7 @@ class WikiCompiler:
             rendered = self._render_verified_wiki_page(
                 top=top,
                 subtree_nodes=subtree_nodes,
+                node_map=node_map,
                 sources_map=sources_map,
                 protected_spans=protected_spans,
                 wiki_model=wiki_model,
@@ -223,6 +267,7 @@ class WikiCompiler:
         self,
         top: AimNode,
         subtree_nodes: list[AimNode],
+        node_map: dict[str, AimNode],
         sources_map: dict[str, dict[str, object]],
         protected_spans: list[str],
         wiki_model: str,
@@ -249,9 +294,29 @@ class WikiCompiler:
             if node.aim_id != top.aim_id:
                 lines.extend([f"{heading_prefix} {node.aim_id} — {node.title}", ""])
 
+            has_rollup = False
+            if node.children:
+                summary_path = (
+                    self.cfg.raw_aims_dir.joinpath(*node.rel_folder_parts(node_map))
+                    / f"{node.slug}_summary.md"
+                )
+                rollup_sections = _extract_rollup_sections(summary_path)
+                if rollup_sections:
+                    has_rollup = True
+                    sec_prefix = "##" if node.aim_id == top.aim_id else "####"
+                    for sec_name in (
+                        "Synthesis Across Sub-Aims",
+                        "Cross-Aim Contradictions",
+                        "Open Questions",
+                    ):
+                        sec_body = rollup_sections.get(sec_name)
+                        if sec_body:
+                            lines.extend([f"{sec_prefix} {sec_name}", "", sec_body, ""])
+
             claims = self.broker.get_claims_for_aim(node.aim_id)
             if not claims:
-                lines.extend(["*No verified claims recorded yet for this scope.*", ""])
+                if not has_rollup:
+                    lines.extend(["*No verified claims recorded yet for this scope.*", ""])
                 continue
 
             by_tier: dict[EvidenceTier, list[ClaimRecord]] = {}

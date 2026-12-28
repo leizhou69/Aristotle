@@ -101,7 +101,9 @@ class LiveModelGateway:
             if api_base:
                 kwargs["api_base"] = api_base
             if effort and effort != "none":
-                kwargs["reasoning_effort"] = effort
+                prov_low, bare = (model.split("/", 1) if "/" in model else ("", model))
+                if prov_low.lower() != "openai" or bare.lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+                    kwargs["reasoning_effort"] = effort
 
             resp = await litellm.acompletion(**kwargs)
             choice = resp.choices[0]
@@ -370,17 +372,35 @@ class DeterministicMockGateway:
             items: list[dict[str, Any]] = []
             if m:
                 srcs = json.loads(m.group(1))
-                for s in srcs[:4]:
-                    txt = (s.get("abstract") or s.get("full_text") or s.get("title") or "").strip()
-                    first_sentence = txt.split(". ")[0].strip()
-                    if len(first_sentence) >= 15:
-                        quote = first_sentence + ("." if not first_sentence.endswith(".") and f"{first_sentence}." in txt else "")
+                for s in srcs[:8]:
+                    full_txt = (s.get("full_text") or "").strip()
+                    abs_txt = (s.get("abstract") or "").strip()
+                    locator = "abstract"
+                    if full_txt:
+                        # Prefer a substantive verbatim line/sentence from full text with page/section locator
+                        loc_m = re.search(r"\[(Page\s+\d+[^\]]*|Section:[^\]]*)\]", full_txt)
+                        locator = loc_m.group(1).strip() if loc_m else "full_text"
+                        body_lines = [
+                            ln.strip()
+                            for ln in full_txt.splitlines()
+                            if ln.strip() and not ln.strip().startswith("[")
+                        ]
+                        body = " ".join(body_lines)
+                        candidate_text = body or full_txt
+                    else:
+                        candidate_text = abs_txt or (s.get("title") or "").strip()
+
+                    # Split into candidate sentences and pick the first substantive one (>= 20 chars)
+                    sentences = [seg.strip() for seg in re.split(r"(?<=[.!?])\s+", candidate_text) if len(seg.strip()) >= 20]
+                    chosen = sentences[0] if sentences else candidate_text[:220].strip()
+                    if len(chosen) >= 15:
+                        quote = chosen[:280].strip()
                         items.append(
                             {
                                 "source_id": s["source_id"],
-                                "statement": f"Source {s['source_id']} reports: {first_sentence}",
+                                "statement": f"Source {s['source_id']} reports: {quote}",
                                 "quote": quote,
-                                "locator": "abstract",
+                                "locator": locator,
                             }
                         )
             return schema.model_validate(

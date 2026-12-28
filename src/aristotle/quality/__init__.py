@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from difflib import SequenceMatcher
 
 from aristotle.config import QualityConfig
+from aristotle.connectors.base import is_non_primary_publication_type
 from aristotle.domain.models import (
     AuthorRef,
     EvidenceTier,
@@ -17,9 +18,11 @@ from aristotle.domain.models import (
 
 _WS_RE = re.compile(r"\s+")
 _PUNCT_DASH_RE = re.compile(r"[‐‑‒–—―−]")
+_INLINE_TAG_RE = re.compile(r"</?(?:i|b|em|strong|sub|sup|p|title|italic|bold|sc)\b[^>]*>", re.IGNORECASE)
 
 
 def _normalize_text(s: str) -> str:
+    s = _INLINE_TAG_RE.sub("", s)
     s = _PUNCT_DASH_RE.sub("-", s)
     s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     return _WS_RE.sub(" ", s).strip().lower()
@@ -65,15 +68,47 @@ def verify_quote_against_source(
 
 def _normalize_author_key(author: AuthorRef) -> tuple[str | None, str]:
     orcid = author.orcid.strip().lower() if author.orcid else None
-    tokens = re.findall(r"[a-z]+", author.name.lower())
-    if not tokens:
+    raw_tokens = re.findall(r"[A-Za-z]+", author.name)
+    if not raw_tokens:
         return orcid, ""
-    if len(tokens) == 1:
-        return orcid, tokens[0]
-    # Support both "First Middle Last" and "Last First" heuristics via sorted pair + surname
-    surname = tokens[-1]
-    first_init = tokens[0][0]
+    if len(raw_tokens) == 1:
+        return orcid, raw_tokens[0].lower()
+    # Handle Europe PMC / PubMed citation format "LastName Initials" (e.g. "Bryant P", "Kim PM")
+    # vs standard "First Middle Last" (e.g. "Patrick Bryant", "A. Zhang").
+    last_tok = raw_tokens[-1]
+    first_tok = raw_tokens[0]
+    if re.fullmatch(r"[A-Z]{1,3}", last_tok) and len(first_tok) > 1 and not first_tok.isupper():
+        surname = raw_tokens[-2].lower()
+        first_init = last_tok[0].lower()
+        return orcid, f"{surname}:{first_init}"
+    surname = last_tok.lower()
+    first_init = first_tok[0].lower()
     return orcid, f"{surname}:{first_init}"
+
+
+def is_review_or_editorial_source(
+    source: SourceRecord,
+    icite_row: dict[str, object] | None = None,
+) -> bool:
+    """Return True if a source is a review, systematic review, editorial, comment, or perspective."""
+    if source.kind == SourceKind.REVIEW:
+        return True
+    meta = source.raw_metadata or {}
+    candidates: list[str] = []
+    pub_types = meta.get("publication_types")
+    if isinstance(pub_types, list):
+        candidates.extend(str(p) for p in pub_types if p)
+    elif isinstance(pub_types, str) and pub_types:
+        candidates.append(pub_types)
+    for k in ("pub_type", "openalex_type", "type"):
+        v = meta.get(k)
+        if isinstance(v, str) and v:
+            candidates.append(v)
+    if is_non_primary_publication_type(candidates):
+        return True
+    if icite_row is not None and icite_row.get("is_research_article") is False:
+        return True
+    return False
 
 
 def authors_are_disjoint(
@@ -147,7 +182,7 @@ def evaluate_source_quality(
     seen_work_groups: set[str] = {source.work_group_id}
 
     for cw in citing_works or []:
-        if cw.is_retracted or cw.kind in (SourceKind.REVIEW, SourceKind.PREPRINT):
+        if cw.is_retracted or cw.kind in (SourceKind.REVIEW, SourceKind.PREPRINT) or is_review_or_editorial_source(cw):
             continue
         if cw.work_group_id in seen_work_groups:
             continue
@@ -163,6 +198,8 @@ def evaluate_source_quality(
     elif source.kind == SourceKind.PDB:
         db_quality["resolution_angstrom"] = source.raw_metadata.get("resolution_angstrom")
         db_quality["method"] = source.raw_metadata.get("method")
+    if is_review_or_editorial_source(source, icite_row=icite_row):
+        db_quality["is_review_or_editorial"] = True
 
     return SourceQuality(
         source_id=source.source_id,
@@ -190,6 +227,9 @@ def assign_evidence_tier(
 
     if primary_source.is_retracted:
         return EvidenceTier.RETRACTED
+
+    if is_review_or_editorial_source(primary_source) or quality.db_quality.get("is_review_or_editorial"):
+        return EvidenceTier.TIER_3
 
     if contradicting_groups >= 1:
         return EvidenceTier.CONTESTED

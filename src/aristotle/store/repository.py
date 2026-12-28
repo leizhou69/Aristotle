@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import duckdb
 from aristotle.domain.models import (
     AimNode,
     ArtifactRecord,
+    AuthorRef,
     ClaimRecord,
     CritiqueRecord,
     DiscoverySubmission,
@@ -23,6 +25,7 @@ from aristotle.domain.models import (
     FeedbackRecord,
     RunRecord,
     SequenceRecord,
+    SourceKind,
     SourceQuality,
     SourceRecord,
     StructureRecord,
@@ -32,6 +35,60 @@ _FORBIDDEN_READONLY_SQL = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|COPY|ATTACH|DETACH|INSTALL|LOAD|EXPORT|IMPORT|PRAGMA|CALL)\b",
     re.IGNORECASE,
 )
+
+_NORM_DASH_RE = re.compile(r"[‐‑‒–—―−]")
+_NORM_WS_RE = re.compile(r"\s+")
+
+
+def _norm_dedup_text(text: str) -> str:
+    s = _NORM_DASH_RE.sub("-", text.lower())
+    s = (
+        s.replace("α", "alpha")
+        .replace("β", "beta")
+        .replace("γ", "gamma")
+        .replace("μ", "u")
+        .replace("µ", "u")
+        .replace("c-alpha", "calpha")
+        .replace("c alpha", "calpha")
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    return _NORM_WS_RE.sub(" ", s).strip()
+
+
+def claims_are_near_duplicate(
+    stmt_a: str,
+    quote_a: str,
+    stmt_b: str,
+    quote_b: str,
+) -> bool:
+    """Return True when two claims from the same `(aim_id, source_id)` are near-identical duplicates."""
+    nq_a = _norm_dedup_text(quote_a)
+    nq_b = _norm_dedup_text(quote_b)
+    if nq_a and nq_b:
+        if nq_a == nq_b:
+            return True
+        if min(len(nq_a), len(nq_b)) >= 25 and (nq_a in nq_b or nq_b in nq_a):
+            return True
+        if SequenceMatcher(None, nq_a, nq_b).ratio() >= 0.80:
+            return True
+
+    ns_a = _norm_dedup_text(stmt_a)
+    ns_b = _norm_dedup_text(stmt_b)
+    if ns_a and ns_b:
+        if ns_a == ns_b:
+            return True
+        if SequenceMatcher(None, ns_a, ns_b).ratio() >= 0.78:
+            return True
+        toks_a = {t for t in re.findall(r"[a-z0-9]+", ns_a) if len(t) >= 3}
+        toks_b = {t for t in re.findall(r"[a-z0-9]+", ns_b) if len(t) >= 3}
+        if toks_a and toks_b:
+            jaccard = len(toks_a & toks_b) / len(toks_a | toks_b)
+            if jaccard >= 0.72:
+                return True
+    return False
 
 
 def _schema_sql() -> str:
@@ -157,17 +214,346 @@ class RepositoryBroker:
                 self._upsert_source(conn, src)
             for qual in sub.qualities:
                 self._upsert_quality(conn, qual)
+
+            # Deduplicate incoming claims within the same (aim_id, source_id, perspective)
+            # and supersede prior active claims from earlier runs for the same (aim_id, source_id, perspective)
+            # so back-to-back re-runs never double-insert near-identical claims.
+            deduped_claims: list[ClaimRecord] = []
+            incoming_by_key: dict[tuple[str, str, str], list[ClaimRecord]] = {}
             for claim in sub.claims:
-                self._upsert_claim(conn, claim)
+                src_id = claim.evidence[0].source_id if claim.evidence else ""
+                quote = claim.evidence[0].quote if claim.evidence else ""
+                key = (claim.aim_id, src_id, claim.perspective)
+                bucket = incoming_by_key.setdefault(key, [])
+                if any(
+                    claims_are_near_duplicate(
+                        claim.statement,
+                        quote,
+                        prev.statement,
+                        prev.evidence[0].quote if prev.evidence else "",
+                    )
+                    for prev in bucket
+                ):
+                    continue
+                bucket.append(claim)
+                deduped_claims.append(claim)
+
+            for (aim_id, src_id, persp), batch in incoming_by_key.items():
+                if not src_id:
+                    continue
+                existing_rows = conn.execute(
+                    """
+                    SELECT DISTINCT c.claim_id, c.run_id, c.statement, ce.quote
+                    FROM claims c
+                    JOIN claim_evidence ce ON c.claim_id = ce.claim_id
+                    WHERE c.aim_id = ? AND ce.source_id = ? AND c.perspective = ? AND c.status = 'active'
+                    """,
+                    [aim_id, src_id, persp],
+                ).fetchall()
+                if not existing_rows:
+                    continue
+
+                prior_run_ids_to_supersede: list[tuple[str, str, str]] = []
+                for ex_cid, ex_run_id, ex_stmt, ex_quote in existing_rows:
+                    if ex_run_id != sub.run_id:
+                        prior_run_ids_to_supersede.append((ex_cid, ex_stmt or "", ex_quote or ""))
+                    else:
+                        # Same run: suppress duplicates in batch
+                        batch[:] = [
+                            c
+                            for c in batch
+                            if not claims_are_near_duplicate(
+                                c.statement,
+                                c.evidence[0].quote if c.evidence else "",
+                                ex_stmt or "",
+                                ex_quote or "",
+                            )
+                        ]
+
+                for ex_cid, ex_stmt, ex_quote in prior_run_ids_to_supersede:
+                    conn.execute(
+                        "UPDATE claims SET status = 'superseded' WHERE claim_id = ?",
+                        [ex_cid],
+                    )
+                    for c in batch:
+                        if c.supersedes_claim_id is None and claims_are_near_duplicate(
+                            c.statement,
+                            c.evidence[0].quote if c.evidence else "",
+                            ex_stmt,
+                            ex_quote,
+                        ):
+                            c.supersedes_claim_id = ex_cid
+                            break
+
+            final_ids = {id(c) for grp in incoming_by_key.values() for c in grp}
+            for claim in deduped_claims:
+                if id(claim) in final_ids:
+                    self._upsert_claim(conn, claim)
+
             for seq in sub.sequences:
                 self._upsert_sequence(conn, seq)
             for st in sub.structures:
                 self._upsert_structure(conn, st)
             for art in sub.proposed_artifacts:
                 self._upsert_artifact(conn, art)
+            self._enforce_review_tier_cap(conn)
         self.export_state_jsonl()
 
+    def _enforce_review_tier_cap(self, conn: duckdb.DuckDBPyConnection) -> int:
+        """Ensure any active claim grounded in a review/editorial source is capped at `Tier_3`."""
+        rows = conn.execute(
+            """
+            SELECT DISTINCT c.claim_id
+            FROM claims c
+            JOIN claim_evidence ce ON c.claim_id = ce.claim_id
+            JOIN sources s ON ce.source_id = s.source_id
+            WHERE c.status = 'active'
+              AND s.kind = 'review'
+              AND c.evidence_tier NOT IN ('Tier_3', 'Retracted')
+            """
+        ).fetchall()
+        for (cid,) in rows:
+            conn.execute(
+                "UPDATE claims SET evidence_tier = 'Tier_3', independent_replications = 0 WHERE claim_id = ?",
+                [cid],
+            )
+        return len(rows)
+
+    def sync_review_tiers(self) -> int:
+        """Enforce the Tier 3 cap on all active claims citing `review` sources and export JSONL state."""
+        with self._writer_conn() as conn:
+            updated = self._enforce_review_tier_cap(conn)
+        if updated > 0:
+            self.export_state_jsonl()
+        return updated
+
+    def deduplicate_active_claims(self, aim_id: str | None = None) -> int:
+        """Deduplicate already-stored active claims for the same `(aim_id, source_id, perspective)`."""
+        superseded_count = 0
+        with self._writer_conn() as conn:
+            if aim_id:
+                rows = conn.execute(
+                    """
+                    SELECT c.claim_id, c.aim_id, ce.source_id, c.perspective, c.run_id, c.statement, ce.quote
+                    FROM claims c
+                    JOIN claim_evidence ce ON c.claim_id = ce.claim_id
+                    WHERE c.status = 'active' AND c.aim_id = ?
+                    ORDER BY c.run_id DESC, c.claim_id DESC
+                    """,
+                    [aim_id],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT c.claim_id, c.aim_id, ce.source_id, c.perspective, c.run_id, c.statement, ce.quote
+                    FROM claims c
+                    JOIN claim_evidence ce ON c.claim_id = ce.claim_id
+                    WHERE c.status = 'active'
+                    ORDER BY c.run_id DESC, c.claim_id DESC
+                    """
+                ).fetchall()
+
+            kept_by_key: dict[tuple[str, str, str], list[tuple[str, str, str]]] = {}
+            for cid, aid, sid, persp, _rid, stmt, quote in rows:
+                key = (aid, sid, persp or "default")
+                kept_list = kept_by_key.setdefault(key, [])
+                matched_keeper: str | None = None
+                for k_cid, k_stmt, k_quote in kept_list:
+                    if claims_are_near_duplicate(stmt or "", quote or "", k_stmt, k_quote):
+                        matched_keeper = k_cid
+                        break
+                if matched_keeper is not None:
+                    conn.execute("UPDATE claims SET status = 'superseded' WHERE claim_id = ?", [cid])
+                    conn.execute(
+                        "UPDATE claims SET supersedes_claim_id = COALESCE(supersedes_claim_id, ?) WHERE claim_id = ?",
+                        [cid, matched_keeper],
+                    )
+                    superseded_count += 1
+                else:
+                    kept_list.append((cid, stmt or "", quote or ""))
+
+        if superseded_count > 0:
+            self.export_state_jsonl()
+        return superseded_count
+
+    def get_kept_local_sources_for_aim(self, aim_id: str) -> list[SourceRecord]:
+        """Return `SourceRecord` objects for all kept local artifacts tagged to `aim_id`."""
+        with self._writer_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.artifact_id, a.kind, a.filename, a.rel_path, a.reason,
+                       s.source_id, s.work_group_id, s.kind, s.pmid, s.doi, s.pmcid,
+                       s.openalex_id, s.accession, s.title, s.abstract, s.full_text,
+                       s.venue, s.pub_year, s.authors, s.is_peer_reviewed, s.is_retracted,
+                       s.url, s.fulltext_artifact_id, s.raw_metadata
+                FROM artifacts a
+                JOIN artifact_aims aa ON a.artifact_id = aa.artifact_id
+                LEFT JOIN sources s ON a.source_id = s.source_id
+                WHERE aa.aim_id = ? AND a.curation_status = 'kept'
+                ORDER BY a.created_at ASC
+                """,
+                [aim_id],
+            ).fetchall()
+
+        records: list[SourceRecord] = []
+        for r in rows:
+            (
+                art_id,
+                art_kind,
+                art_filename,
+                art_rel_path,
+                art_reason,
+                s_id,
+                wg_id,
+                s_kind,
+                pmid,
+                doi,
+                pmcid,
+                oa_id,
+                acc,
+                title,
+                abstract,
+                full_text,
+                venue,
+                pub_year,
+                authors_raw,
+                is_pr,
+                is_ret,
+                url,
+                ft_art_id,
+                raw_meta_raw,
+            ) = r
+            if art_kind not in ("pdf", "note", "table", "xml"):
+                continue
+            authors_data = json.loads(authors_raw) if isinstance(authors_raw, str) else (authors_raw or [])
+            authors = [AuthorRef.model_validate(a) for a in authors_data] if isinstance(authors_data, list) else []
+            meta = json.loads(raw_meta_raw) if isinstance(raw_meta_raw, str) else (raw_meta_raw or {})
+            if not isinstance(meta, dict):
+                meta = {}
+            meta = {
+                **meta,
+                "artifact_rel_path": art_rel_path,
+                "artifact_kind": art_kind,
+                "artifact_filename": art_filename,
+            }
+            sid = s_id or f"local:{art_id[:12]}"
+            records.append(
+                SourceRecord(
+                    source_id=sid,
+                    work_group_id=wg_id or f"work:{sid}",
+                    kind=SourceKind(s_kind) if s_kind else SourceKind.LOCAL_FILE,
+                    pmid=pmid,
+                    doi=doi,
+                    pmcid=pmcid,
+                    openalex_id=oa_id,
+                    accession=acc,
+                    title=title or art_filename or sid,
+                    abstract=abstract or art_reason or "",
+                    full_text=full_text or "",
+                    venue=venue or "Local Workspace Artifact",
+                    pub_year=pub_year,
+                    authors=authors,
+                    is_peer_reviewed=bool(is_pr) if is_pr is not None else False,
+                    is_retracted=bool(is_ret) if is_ret is not None else False,
+                    url=url,
+                    fulltext_artifact_id=ft_art_id or art_id,
+                    raw_metadata=meta,
+                )
+            )
+        return records
+
     def _upsert_source(self, conn: duckdb.DuckDBPyConnection, src: SourceRecord) -> None:
+        # Preserve already-stored richer fields (especially `full_text`, `fulltext_artifact_id`, `abstract`,
+        # `pmcid`, `doi`, `openalex_id`, and conservative `review`/`retracted` flags) so concurrent Sub-Aims
+        # discovering the same paper without fetching full text never clobber an existing full_text.
+        existing = conn.execute(
+            """
+            SELECT kind, pmid, doi, pmcid, openalex_id, accession, title, abstract, full_text,
+                   venue, pub_year, authors, is_peer_reviewed, is_retracted, url,
+                   fulltext_artifact_id, raw_metadata, first_seen_at
+            FROM sources WHERE source_id = ?
+            """,
+            [src.source_id],
+        ).fetchone()
+
+        kind_val = src.kind.value
+        pmid = src.pmid
+        doi = src.doi
+        pmcid = src.pmcid
+        openalex_id = src.openalex_id
+        accession = src.accession
+        title = src.title
+        abstract = src.abstract
+        full_text = src.full_text
+        venue = src.venue
+        pub_year = src.pub_year
+        authors_json = json.dumps([a.model_dump() for a in src.authors])
+        is_peer_reviewed = src.is_peer_reviewed
+        is_retracted = src.is_retracted
+        url = src.url
+        fulltext_artifact_id = src.fulltext_artifact_id
+        raw_metadata = dict(src.raw_metadata)
+        first_seen_at = src.first_seen_at
+
+        if existing is not None:
+            (
+                ex_kind,
+                ex_pmid,
+                ex_doi,
+                ex_pmcid,
+                ex_oa,
+                ex_acc,
+                ex_title,
+                ex_abs,
+                ex_ft,
+                ex_venue,
+                ex_year,
+                ex_authors,
+                ex_pr,
+                ex_ret,
+                ex_url,
+                ex_ft_art,
+                ex_meta_raw,
+                ex_first_seen,
+            ) = existing
+            if ex_kind == SourceKind.REVIEW.value or kind_val == SourceKind.REVIEW.value:
+                kind_val = SourceKind.REVIEW.value
+            pmid = pmid or ex_pmid
+            doi = doi or ex_doi
+            pmcid = pmcid or ex_pmcid
+            openalex_id = openalex_id or ex_oa
+            accession = accession or ex_acc
+            title = title or ex_title or ""
+            if len(ex_abs or "") > len(abstract or ""):
+                abstract = ex_abs or ""
+            ex_ft_str = ex_ft or ""
+            new_ft_str = full_text or ""
+            if ex_ft_str and new_ft_str:
+                ex_is_pdf = "[Page " in ex_ft_str[:200]
+                new_is_pdf = "[Page " in new_ft_str[:200]
+                ex_is_jats = "[Section:" in ex_ft_str[:200]
+                new_is_jats = "[Section:" in new_ft_str[:200]
+                if (ex_is_pdf and new_is_jats and "[Section:" not in ex_ft_str) or (
+                    ex_is_jats and new_is_pdf and "[Page " not in ex_ft_str
+                ):
+                    full_text = f"{ex_ft_str}\n\n{new_ft_str}"
+                elif len(ex_ft_str) > len(new_ft_str):
+                    full_text = ex_ft_str
+            elif len(ex_ft_str) > len(new_ft_str):
+                full_text = ex_ft_str
+            venue = venue or ex_venue or ""
+            pub_year = pub_year or ex_year
+            if not src.authors and ex_authors:
+                authors_json = ex_authors if isinstance(ex_authors, str) else json.dumps(ex_authors)
+            is_retracted = bool(is_retracted or ex_ret)
+            url = url or ex_url
+            fulltext_artifact_id = fulltext_artifact_id or ex_ft_art
+            ex_meta = json.loads(ex_meta_raw) if isinstance(ex_meta_raw, str) else (ex_meta_raw or {})
+            if isinstance(ex_meta, dict):
+                raw_metadata = {**ex_meta, **raw_metadata}
+            if ex_first_seen is not None:
+                first_seen_at = ex_first_seen
+
         conn.execute(
             """
             INSERT OR REPLACE INTO sources
@@ -179,24 +565,24 @@ class RepositoryBroker:
             [
                 src.source_id,
                 src.work_group_id,
-                src.kind.value,
-                src.pmid,
-                src.doi,
-                src.pmcid,
-                src.openalex_id,
-                src.accession,
-                src.title,
-                src.abstract,
-                src.full_text,
-                src.venue,
-                src.pub_year,
-                json.dumps([a.model_dump() for a in src.authors]),
-                src.is_peer_reviewed,
-                src.is_retracted,
-                src.url,
-                src.fulltext_artifact_id,
-                json.dumps(src.raw_metadata),
-                src.first_seen_at,
+                kind_val,
+                pmid,
+                doi,
+                pmcid,
+                openalex_id,
+                accession,
+                title,
+                abstract,
+                full_text,
+                venue,
+                pub_year,
+                authors_json,
+                is_peer_reviewed,
+                is_retracted,
+                url,
+                fulltext_artifact_id,
+                json.dumps(raw_metadata),
+                first_seen_at,
                 src.last_checked_at,
             ],
         )
@@ -266,6 +652,15 @@ class RepositoryBroker:
             )
 
     def _upsert_artifact(self, conn: duckdb.DuckDBPyConnection, a: ArtifactRecord) -> None:
+        # Preserve prior human curation decision (`kept` or `dropped`) when a discovery run re-proposes the same SHA-256
+        cur_status = a.curation_status
+        if cur_status == "proposed":
+            row = conn.execute(
+                "SELECT curation_status FROM artifacts WHERE artifact_id = ?",
+                [a.artifact_id],
+            ).fetchone()
+            if row and row[0] in ("kept", "dropped"):
+                cur_status = str(row[0])
         conn.execute(
             """
             INSERT OR REPLACE INTO artifacts
@@ -281,7 +676,7 @@ class RepositoryBroker:
                 a.size_bytes,
                 a.rel_path,
                 a.source_id,
-                a.curation_status,
+                cur_status,
                 a.proposed_by,
                 a.reason,
                 a.created_at,
@@ -640,6 +1035,7 @@ class RepositoryBroker:
             ("claims", "ORDER BY claim_id"),
             ("claim_evidence", "ORDER BY evidence_id"),
             ("artifacts", "ORDER BY artifact_id"),
+            ("artifact_aims", "ORDER BY artifact_id, aim_id"),
             ("sequences", "ORDER BY seq_id"),
             ("structures", "ORDER BY pdb_id"),
             ("feedback", "ORDER BY feedback_id"),

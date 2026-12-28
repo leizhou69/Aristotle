@@ -243,18 +243,54 @@ def parse_pdb_metadata(
     )
 
 
-def extract_pdf_text(pdf_path: Path) -> str:
-    """Extract plain text from a PDF using `pypdf` if available."""
+_PDF_SECTION_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(Abstract|Summary|Introduction|Background|Results|Results\s+and\s+Discussion|"
+    r"Discussion|Conclusion|Conclusions|Methods|Materials\s+and\s+Methods|"
+    r"Experimental(?:\s+Section|\s+Procedures)?|Supporting\s+Information|"
+    r"Supplementary(?:\s+Information|\s+Methods|\s+Materials)?|"
+    r"Data\s+Availability|Code\s+Availability|Acknowledgements?|References|Bibliography)\s*$",
+    re.IGNORECASE,
+)
+_LINE_HYPHEN_RE = re.compile(r"([A-Za-z])-\s*\n\s*([a-z])")
+
+
+def _detect_pdf_section(page_text: str, current_section: str) -> str:
+    """Detect the dominant section heading on a PDF page, falling back to `current_section`."""
+    detected = current_section
+    for raw_line in page_text.splitlines():
+        line = raw_line.strip()
+        if not line or len(line) > 80:
+            continue
+        m = _PDF_SECTION_RE.match(line)
+        if m:
+            detected = m.group(1).strip()
+            break
+    return detected
+
+
+def extract_pdf_text(pdf_path: Path, max_chars: int = 250000) -> str:
+    """Extract plain text from a PDF with `[Page N | Section: ...]` provenance markers using `pypdf`."""
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]
 
         reader = PdfReader(str(pdf_path))
         pages: list[str] = []
+        current_section = "Front Matter"
+        total_len = 0
         for idx, page in enumerate(reader.pages, start=1):
-            txt = page.extract_text() or ""
-            if txt.strip():
-                pages.append(f"[Page {idx}]\n{txt.strip()}")
-        return "\n\n".join(pages)
+            raw_txt = page.extract_text() or ""
+            txt = _LINE_HYPHEN_RE.sub(r"\1\2", raw_txt).strip()
+            if not txt:
+                continue
+            current_section = _detect_pdf_section(txt, current_section)
+            banner = f"[Page {idx} | Section: {current_section}]"
+            block = f"{banner}\n{txt}"
+            pages.append(block)
+            total_len += len(block) + 2
+            if total_len >= max_chars:
+                break
+        return "\n\n".join(pages)[:max_chars]
     except ImportError:
         return ""
 

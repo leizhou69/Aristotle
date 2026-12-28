@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 from aristotle.domain.models import AimDiffItem, AimDiffType, AimNode, AimScopeHints
@@ -252,6 +254,88 @@ def ensure_aim_folder_tree(raw_aims_dir: Path, nodes: list[AimNode], node_map: d
                 encoding="utf-8",
             )
     return folder_paths
+
+
+def _is_stub_only_aim_dir(dir_path: Path) -> bool:
+    """Return True iff `dir_path` contains only empty/initialized pre-revision stub files."""
+    for p in dir_path.rglob("*"):
+        if p.is_dir():
+            continue
+        name = p.name
+        if name.endswith("_evidence.md"):
+            return False
+        if name.endswith("_summary.md"):
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            if "status: initialized" not in txt and "No discovery runs recorded yet" not in txt:
+                return False
+        elif name.endswith("_history.md"):
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            if "## [" in txt:
+                return False
+        else:
+            return False
+    return True
+
+
+def find_orphaned_aim_dirs(raw_aims_dir: Path, folder_paths: dict[str, Path]) -> list[Path]:
+    """Identify directories under `raw/aims/` that no longer correspond to any active Aim in `aims.md`."""
+    if not raw_aims_dir.is_dir():
+        return []
+    root_resolved = raw_aims_dir.resolve()
+    expected: set[Path] = {root_resolved}
+    for fpath in folder_paths.values():
+        cur = fpath.resolve()
+        while True:
+            expected.add(cur)
+            if cur == root_resolved or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    orphans: list[Path] = []
+
+    def _walk(cur_dir: Path) -> None:
+        for child in sorted(cur_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            if child.name.startswith("_"):
+                continue
+            if child.resolve() not in expected:
+                orphans.append(child)
+            else:
+                _walk(child)
+
+    _walk(raw_aims_dir)
+    return orphans
+
+
+def prune_orphaned_aim_dirs(
+    raw_aims_dir: Path,
+    folder_paths: dict[str, Path],
+    archive_dir: Path | None = None,
+) -> dict[str, list[str]]:
+    """Prune empty pre-revision stub directories and archive any populated orphaned Aim directories."""
+    pruned: list[str] = []
+    archived: list[str] = []
+    orphans = find_orphaned_aim_dirs(raw_aims_dir, folder_paths)
+    if not orphans:
+        return {"pruned": pruned, "archived": archived}
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    arch_root = archive_dir or (raw_aims_dir.parent / "archived_aims")
+
+    for orphan in orphans:
+        rel_str = str(orphan.relative_to(raw_aims_dir))
+        if _is_stub_only_aim_dir(orphan):
+            shutil.rmtree(orphan)
+            pruned.append(rel_str)
+        else:
+            arch_root.mkdir(parents=True, exist_ok=True)
+            safe_rel = rel_str.replace("/", "__")
+            dest = arch_root / f"{stamp}_{safe_rel}"
+            shutil.move(str(orphan), str(dest))
+            archived.append(rel_str)
+
+    return {"pruned": pruned, "archived": archived}
 
 
 def postorder_aim_ids(
