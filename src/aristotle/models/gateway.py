@@ -150,6 +150,16 @@ class LiveModelGateway:
                 api_key = os.environ.get("ANTHROPIC_API_KEY")
                 if not api_key:
                     raise RuntimeError("ANTHROPIC_API_KEY is not set in environment.")
+                anth_body: dict[str, Any] = {
+                    "model": bare_model,
+                    "max_tokens": max_tokens,
+                    "system": system,
+                    "messages": [{"role": "user", "content": user}],
+                }
+                if bare_model.lower().startswith(("claude-opus-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6")):
+                    anth_body["thinking"] = {"type": "adaptive"}
+                    if effort and effort != "none":
+                        anth_body["output_config"] = {"effort": effort}
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
                     headers={
@@ -157,12 +167,7 @@ class LiveModelGateway:
                         "anthropic-version": "2023-06-01",
                         "content-type": "application/json",
                     },
-                    json={
-                        "model": bare_model,
-                        "max_tokens": max_tokens,
-                        "system": system,
-                        "messages": [{"role": "user", "content": user}],
-                    },
+                    json=anth_body,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -412,9 +417,13 @@ class DeterministicMockGateway:
         if sname == "RollUpInspectionRequest":
             return schema.model_validate({"evidence_files_to_inspect": [], "reason": "Child summaries are consistent."})
         if sname == "RollUpOutput":
+            ev_matches = re.findall(r"\[\^(ev_[A-Za-z0-9_-]+)\]", user)
+            fn_suffix = f" [^{ev_matches[0]}]" if ev_matches else ""
             return schema.model_validate(
                 {
-                    "executive_synthesis": "Bottom-up synthesis integrating verified child Sub-Aim findings while preserving evidence tiers.",
+                    "executive_synthesis": (
+                        f"Bottom-up synthesis integrating verified child Sub-Aim findings while preserving evidence tiers.{fn_suffix}"
+                    ),
                     "cross_aim_contradictions": [],
                     "open_questions": ["Resolve remaining single-group findings via orthogonal structural or biochemical assays."],
                 }

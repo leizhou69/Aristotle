@@ -307,12 +307,14 @@ async def test_multi_source_citing_works_resilient_to_openalex_429() -> None:
             icite_row=icite_map["40542165"],
             current_year=2026,
         )
-        # Disjoint primary papers: 50000001 and 50000004 -> 2 independent groups
+        # Disjoint primary papers: 50000001 and 50000004 -> 2 independent citing groups
         # Same-group follow-up (Baker D vs David Baker): 1 self follow-up
         # Review (50000003) and Preprint (PPR999999): excluded!
         assert qual.independent_citing_groups == 2
         assert qual.self_followup_count == 1
-        assert assign_evidence_tier(origin, qual, current_year=2026) == EvidenceTier.TIER_1
+        # Citation-only citing groups keep single-source primary paper at Tier 2A; verified claim replication earns Tier 1
+        assert assign_evidence_tier(origin, qual, current_year=2026) == EvidenceTier.TIER_2A
+        assert assign_evidence_tier(origin, qual, independent_replications=1, current_year=2026) == EvidenceTier.TIER_1
 
 
 @pytest.mark.asyncio

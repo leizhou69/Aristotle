@@ -39,8 +39,13 @@ from aristotle.domain.models import (
 from aristotle.models.gateway import ModelGateway
 from aristotle.quality import (
     assign_evidence_tier,
+    check_claim_quote_entailment,
     evaluate_source_quality,
+    is_abstract_only_evidence,
+    is_hypothesis_or_speculative_evidence,
+    is_provisional_or_single_group_statement,
     is_review_or_editorial_source,
+    is_secondary_citation_evidence,
     verify_quote_against_source,
 )
 from aristotle.store.repository import claims_are_near_duplicate
@@ -61,6 +66,8 @@ class RawClaimExtraction(BaseModel):
     statement: str
     quote: str
     locator: str = "abstract"
+    is_secondary_citation: bool = False
+    is_hypothesis_or_model: bool = False
 
 
 class ExtractionOutput(BaseModel):
@@ -189,8 +196,14 @@ def select_fulltext_for_extraction(
             score += 50.0  # Always anchor with opening page/abstract
         if "author affiliation" in header:
             score += 45.0  # Preserve affiliation provenance block
-        if any(k in header for k in ("result", "table", "method", "material", "experimental", "abstract", "discussion")):
-            score += 14.0
+        if any(k in header for k in ("result", "table", "method", "material", "experimental", "procedure")):
+            score += 18.0
+        elif "abstract" in header:
+            score += 12.0
+        elif any(k in header for k in ("discussion", "conclusion")):
+            score += 2.0
+        elif any(k in header for k in ("introduction", "background")):
+            score -= 6.0
         quant_hits = len(_QUANT_SIGNAL_RE.findall(ch))
         score += min(quant_hits * 1.5, 30.0)
         if aim_terms:
@@ -514,16 +527,27 @@ class AimSubAgent:
         if candidate_sources:
             ext_sys = (
                 "You are an Aristotle scientific evidence extractor. "
-                "Extract concise, atomic scientific statements strictly supported by exact verbatim quotes from `abstract` or `full_text` in SOURCES_JSON. "
-                "Never extrapolate beyond what the quote explicitly states. Honor exclusions and standing errors strictly, "
-                "including author/institution affiliation exclusions using `authors_affiliations` on each source (never extract "
-                "from sources violating an `EXCLUDE` rule, and state corresponding-author country/institution in `statement` only when shown "
-                "in `authors_affiliations` or `full_text`). "
-                "When `full_text` is provided (from local PDFs or PMC/Europe PMC full-text XML), extract concrete experimental "
-                "details with verbatim quotes and exact page/section locators (e.g. `Page 4 | Section: Results` or `Section: Methods`): "
-                "exact PDB IDs, peptide sequences, cyclization chemistries/topologies, per-target experimental hit rates, "
-                "quantitative Kd/IC50/EC50 values and assay methods (SPR/BLI/ITC), structural RMSDs, negative/inactive controls, "
-                "and custom peptide synthesis service providers named in Materials/Methods."
+                "Extract concise, atomic scientific statements strictly entailed by exact verbatim quotes from `abstract` or `full_text` in SOURCES_JSON. "
+                "HARD PROVENANCE RULES:\n"
+                "1. STRICT CLAIM-TO-QUOTE ENTAILMENT: Every single number, p-value, sample size (n), dose, concentration, duration, age, temperature, "
+                "wavelength, fold-change, strain, sex, reagent, gene/protein identifier, and mechanistic qualifier in `statement` MUST appear explicitly "
+                "in `quote`. Never pull parameters from another paragraph without quoting that paragraph too. When an experimental parameter (e.g., dose, "
+                "diet, sex, duration in Methods) and outcome (in Results) live in separate paragraphs of the SAME paper, either quote BOTH verbatim passages "
+                "joined by ` [...] ` (and list both locators, e.g., `Section: Methods; Section: Results`) OR omit the unquoted parameter from `statement` "
+                "and extract it as a separate atomic claim.\n"
+                "2. NO SECONDARY-CITATION LAUNDERING: From primary research articles, extract ONLY the paper's OWN primary experimental methods, results, "
+                "and controls from `Results`, `Methods`, `Tables`, or primary `Abstract`. NEVER extract claims from `Introduction`/`Background` or `Discussion` "
+                "that merely summarize or cite another group's earlier publication (`Author et al.`, `[12]`). Set `is_secondary_citation: true` whenever a "
+                "passage attributes a finding to prior work.\n"
+                "3. HYPOTHESES & COMPUTATIONAL MODELS: Never upgrade tentative `Discussion` hypotheses (`may`, `could`, `suggests`) or unvalidated "
+                "computational/structural models into established experimental facts; set `is_hypothesis_or_model: true` when extracting a hypothesis or model.\n"
+                "4. ABSTRACT-ONLY & EXCLUSIONS: When `full_text` is absent, never invent parameters not in `abstract`. Honor `EXCLUDE` rules and standing "
+                "errors strictly, including author/institution affiliation exclusions using `authors_affiliations` (state corresponding-author "
+                "country/institution in `statement` only when shown in `authors_affiliations` or `full_text`).\n"
+                "5. FULL-TEXT DETAIL: When `full_text` is provided (from local PDFs or PMC/Europe PMC XML), extract concrete primary experimental details "
+                "with verbatim quotes and exact page/section locators (e.g., `Page 4 | Section: Results` or `Section: Methods`): exact PDB IDs, peptide "
+                "sequences, cyclization chemistries/topologies, per-target hit rates, quantitative Kd/IC50/EC50 values and assay methods (SPR/BLI/ITC), "
+                "structural RMSDs, negative/inactive controls, and custom synthesis providers named in Materials/Methods."
             )
 
             fulltext_batch_sources = [s for s in candidate_sources if len(s.full_text.strip()) >= 400]
@@ -587,8 +611,63 @@ class AimSubAgent:
                     if oq and oq not in open_questions:
                         open_questions.append(oq)
 
-            seen_claims_by_src: dict[str, list[tuple[str, str]]] = {}
+            # Bounded 1-shot entailment repair for live runs when statement introduces ungrounded numbers/identifiers
+            repaired_raw_claims: list[RawClaimExtraction] = []
+            repair_candidates: list[dict[str, Any]] = []
             for raw_c in raw_claims_all:
+                src = sources_by_id.get(raw_c.source_id)
+                if src is None:
+                    continue
+                ok_q, _ = verify_quote_against_source(
+                    quote=raw_c.quote,
+                    source=src,
+                    threshold=self.cfg.discovery.quote_match_threshold,
+                )
+                if not ok_q:
+                    continue
+                ent_ok, ent_issues = check_claim_quote_entailment(raw_c.statement, raw_c.quote)
+                if ent_ok or is_mock:
+                    repaired_raw_claims.append(raw_c)
+                else:
+                    repair_candidates.append(
+                        {
+                            "source_id": raw_c.source_id,
+                            "statement": raw_c.statement,
+                            "quote": raw_c.quote,
+                            "locator": raw_c.locator,
+                            "issues": ent_issues,
+                            "abstract": src.abstract[:1500],
+                            "full_text_excerpt": select_fulltext_for_extraction(src.full_text, aim, max_chars=8000)
+                            if src.full_text
+                            else "",
+                        }
+                    )
+
+            if repair_candidates and not is_mock:
+                repair_sys = (
+                    "You are an Aristotle claim-to-quote entailment auditor. "
+                    "Each candidate claim below failed mechanical entailment because `statement` included numbers or identifiers "
+                    "not present in `quote`. For EACH candidate, either: "
+                    "(A) rewrite `statement` strictly so EVERY number, p-value, dose, duration, sample size, and identifier appears explicitly in `quote`, OR "
+                    "(B) expand `quote` using verbatim passage(s) from the same source joined by ` [...] ` (updating `locator` to include all quoted sections) "
+                    "so every detail in `statement` is literally quoted. Drop any claim that cannot be strictly entailed by verbatim text from the source."
+                )
+                try:
+                    rep_out = await self.gateway.complete_structured(
+                        system=repair_sys,
+                        user=f"CANDIDATES_TO_REPAIR_JSON:\n{json.dumps(repair_candidates[:16], ensure_ascii=False)}",
+                        schema=ExtractionOutput,
+                        model=extractor_model,
+                        effort=eff,
+                        max_tokens=max_tok,
+                        api_base=profile.api_base,
+                    )
+                    repaired_raw_claims.extend(rep_out.claims)
+                except Exception:
+                    pass
+
+            seen_claims_by_src: dict[str, list[tuple[str, str]]] = {}
+            for raw_c in repaired_raw_claims:
                 src = sources_by_id.get(raw_c.source_id)
                 if src is None:
                     continue
@@ -599,6 +678,19 @@ class AimSubAgent:
                 )
                 if not ok:
                     continue
+
+                # Enforce mechanical claim-to-quote entailment on all accepted claims
+                ent_ok, _ = check_claim_quote_entailment(raw_c.statement, raw_c.quote)
+                if not ent_ok:
+                    continue
+
+                # Block secondary-citation laundering from primary research articles (reviews remain allowed at Tier 3)
+                is_review_src = is_review_or_editorial_source(src)
+                is_sec_det, _ = is_secondary_citation_evidence(raw_c.quote, raw_c.locator, raw_c.statement)
+                is_sec = bool(raw_c.is_secondary_citation or is_sec_det)
+                if is_sec and not is_review_src:
+                    continue
+
                 prior_pairs = seen_claims_by_src.setdefault(src.source_id, [])
                 if any(
                     claims_are_near_duplicate(raw_c.statement, raw_c.quote, p_stmt, p_quote)
@@ -608,11 +700,22 @@ class AimSubAgent:
                 prior_pairs.append((raw_c.statement, raw_c.quote))
 
                 qual = qualities[src.source_id]
+                is_abs_only = is_abstract_only_evidence(src, raw_c.locator)
+                is_hyp_det, _ = is_hypothesis_or_speculative_evidence(raw_c.quote, raw_c.locator, raw_c.statement)
+                is_hyp = bool(raw_c.is_hypothesis_or_model or is_hyp_det)
+                is_prov = is_provisional_or_single_group_statement(raw_c.statement)
+
+                # A single newly extracted PRIMARY_ORIGIN source has 0 verified claim-level independent replications.
+                # Citation counts (`qual.independent_citing_groups`) are kept as bibliometric metadata, NEVER promoted to Tier 1.
                 tier = assign_evidence_tier(
                     primary_source=src,
                     quality=qual,
-                    independent_replications=qual.independent_citing_groups,
+                    independent_replications=0,
                     cfg=self.cfg.quality,
+                    is_abstract_only=is_abs_only,
+                    is_secondary_citation=is_sec,
+                    is_hypothesis_or_model=is_hyp,
+                    is_provisional_statement=is_prov,
                 )
                 cid = f"clm_{uuid.uuid4().hex[:8]}"
                 ev_id = f"ev_{uuid.uuid4().hex[:8]}"
@@ -639,7 +742,7 @@ class AimSubAgent:
                     claim_id=cid,
                     source_id=src.source_id,
                     stance=EvidenceStance.PRIMARY_ORIGIN,
-                    author_disjoint=qual.independent_citing_groups > 0,
+                    author_disjoint=False,
                     quote=raw_c.quote,
                     locator=raw_c.locator,
                     match_score=match_score,
@@ -653,7 +756,7 @@ class AimSubAgent:
                         perspective=perspective,
                         statement=raw_c.statement,
                         evidence_tier=tier,
-                        independent_replications=qual.independent_citing_groups,
+                        independent_replications=0,
                         evidence=[ev_item],
                     )
                 )
@@ -752,13 +855,16 @@ class AimSubAgent:
                 q = qualities[ev.source_id]
                 ev_basename = Path(ev.evidence_file).name if ev.evidence_file else ""
                 ev_link = f" ([evidence card]({ev_basename}))" if ev_basename else ""
+                is_abs = is_abstract_only_evidence(src, ev.locator)
+                abs_tag = " [abstract-only]" if is_abs and "abstract-only" not in c.statement.lower() else ""
                 lines.append(
-                    f"- {c.evidence_tier.badge} {c.statement}{ev_link} [^{ev.evidence_id}]"
+                    f"- {c.evidence_tier.badge}{abs_tag} {c.statement}{ev_link} [^{ev.evidence_id}]"
                 )
                 rcr_str = f", RCR={q.nih_rcr:.2f}" if q.nih_rcr is not None else ""
+                access_str = "abstract-only" if is_abs else "full-text"
                 footnotes.append(
                     f"[^{ev.evidence_id}]: `{src.source_id}` ({src.title}; cites={q.citation_count}{rcr_str}, "
-                    f"indep_groups={q.independent_citing_groups}) — \"{ev.quote}\" ({ev.locator})"
+                    f"citing_groups={q.independent_citing_groups}, access={access_str}) — \"{ev.quote}\" ({ev.locator})"
                 )
             lines.extend(["", "## Open Questions", ""])
             for oq in open_questions or ["Evaluate cross-group reproducibility on single-group findings."]:

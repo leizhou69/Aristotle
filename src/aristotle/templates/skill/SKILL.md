@@ -17,7 +17,7 @@ Aristotle maintains a structured, verifiable research workspace inside **any** p
 2. **Recursive `/raw/aims/` vs. Researcher `/wiki/`:**
    - `raw/aims/<Aim>/<SubAim>/` holds `<slug>_summary.md`, `<slug>_history.md`, and `{specific_evidence}.md` cards managed by Aristotle sub-agents. Do **not** hand-edit `raw/` files.
    - `wiki/` holds the living synthesis (`wiki/index.md`, `wiki/aims/A1.md`, `wiki/artifacts-review.md`). Human edits to `wiki/` and `> [!feedback]` callouts are protected across recompiles.
-3. **Evidence Quality & Independent Replication:** Always distinguish `[Tier 1: Independently Verified]` (replicated by author/institution-disjoint groups) from `[Tier 2A: Single-Group Primary]`, `[Tier 2B: Unfollowed Primary]`, `[Tier 3: Preliminary / Unreviewed]`, and `[Contested]`.
+3. **Evidence Quality, Independent Replication & Footnote Contract (`WIKI.md` §1–§2):** Always distinguish `[Tier 1: Independently Verified]` (verified claim-level replication by author/institution-disjoint primary studies on full text, or curated Swiss-Prot/high-res PDB — **never** citation counts alone or abstract-only claims) from `[Tier 2A: Single-Group Primary]`, `[Tier 2B: Unfollowed Primary]`, `[Tier 3: Preliminary / Unreviewed]` (reviews, preprints, computational models, Discussion hypotheses, and secondary citations), and `[Contested]`. Every factual claim across all `wiki/` pages (including parent roll-ups and custom thematic syntheses) must carry verified `[^ev_...]` footnotes resolving to `kb.duckdb`, never bare PMIDs alone, and every parameter in a claim statement must be entailed by its attached quote.
 4. **Internal_critic Authorship Seam:** When running `aristotle critique`, Aristotle's `Internal_critic` diagnoses *where* and *why* an artifact fails (`[WRONG]`, `[UNSUPPORTED]`, `[UNDERSPECIFIED]`) on a **disjoint LLM family** without rewriting the summary. Confirm with the researcher before promoting traps to `errors.md`.
 
 ## Standard Workflows
@@ -42,12 +42,13 @@ Databases: pubmed, ncbi, europepmc, openalex, icite, uniprot, pdb
 ### 3. Run Scoped Sub-Agent Discovery & Roll-Up
 ```bash
 # Run all leaf sub-aims under A1, roll up to A1, and compile wiki/:
-aristotle run --workspace <project-dir> --aim A1 --profile default
+aristotle run --workspace <project-dir> --aim A1 --profile gemini_neon
 
 # Run with a specific runtime LLM perspective and compare:
-aristotle run --workspace <project-dir> --aim A1.1 --model gemini/gemini-2.5-pro --perspective gemini
-aristotle run --workspace <project-dir> --aim A1.1 --model anthropic/claude-sonnet-4-5 --perspective claude
-aristotle compare --workspace <project-dir> --aim A1.1 --perspectives gemini,claude
+aristotle run --workspace <project-dir> --aim A1.1 --model gemini/gemini-4-neon --perspective gemini
+aristotle run --workspace <project-dir> --aim A1.1 --model openai/gpt-6.3-astra --perspective openai
+aristotle run --workspace <project-dir> --aim A1.1 --model anthropic/claude-opus-5-6 --perspective claude
+aristotle compare --workspace <project-dir> --aim A1.1 --perspectives gemini,openai
 ```
 
 ### 4. Run Internal_critic Cross-Model-Family KB QC
@@ -56,7 +57,7 @@ aristotle compare --workspace <project-dir> --aim A1.1 --perspectives gemini,cla
 aristotle critique run wiki/aims/A1.md --workspace <project-dir> --effort high
 
 # Promote a researcher-confirmed blind spot into errors.md:
-aristotle critique promote wiki/aims/A1.review-openai_gpt-4.1.md --workspace <project-dir> \
+aristotle critique promote wiki/aims/A1.review-openai_gpt-6.3-astra.md --workspace <project-dir> \
   --note "Do not infer protease inhibition from serpin clade membership without cleavage/complex assay evidence."
 ```
 

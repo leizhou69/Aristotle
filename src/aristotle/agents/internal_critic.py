@@ -88,7 +88,7 @@ def select_disjoint_critic_model(
     profile_diogenes_model: str | None = None,
 ) -> str:
     """Ensure Internal_critic runs on a different weight family from the models that authored the target artifact."""
-    resolved_profile_model = profile_critic_model or profile_diogenes_model or "openai/gpt-4.1"
+    resolved_profile_model = profile_critic_model or profile_diogenes_model or "openai/gpt-6.3-astra"
     author_list = author_models or []
     fallbacks = fallback_models or []
     author_families = {infer_model_family(m) for m in author_list if m}

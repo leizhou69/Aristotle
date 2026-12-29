@@ -157,8 +157,28 @@ def test_independent_group_corroboration_and_evidence_tiers() -> None:
         current_year=2026,
     )
     assert q_verified.independent_citing_groups == 1
-    tier = assign_evidence_tier(origin, q_verified, current_year=2026)
+    # Mere independent citing groups keep a single-source paper at Tier 2A (never inflate to Tier 1!)
+    assert assign_evidence_tier(origin, q_verified, current_year=2026) == EvidenceTier.TIER_2A
+    # Verified claim-level independent replication on full text promotes to Tier 1
+    tier = assign_evidence_tier(
+        origin,
+        q_verified,
+        independent_replications=1,
+        is_abstract_only=False,
+        current_year=2026,
+    )
     assert tier == EvidenceTier.TIER_1
+    # Abstract-only claims cannot earn Tier 1 even when independent_replications >= 1
+    assert (
+        assign_evidence_tier(
+            origin,
+            q_verified,
+            independent_replications=1,
+            is_abstract_only=True,
+            current_year=2026,
+        )
+        == EvidenceTier.TIER_2A
+    )
 
     # Old paper (>3 yr) with low citations and 0 independent groups -> Tier_2B (Unfollowed Primary)
     unfollowed = SourceRecord(

@@ -10,9 +10,12 @@ from pathlib import Path
 
 from aristotle.aims import ensure_aim_folder_tree, load_aims_file, prune_orphaned_aim_dirs
 from aristotle.config import WorkspaceConfig
-from aristotle.domain.models import AimNode, ClaimRecord, EvidenceTier, FeedbackRecord, RunRecord
+from aristotle.domain.models import AimNode, ClaimRecord, EvidenceTier, FeedbackRecord, RunRecord, SourceKind, SourceRecord
 from aristotle.models.gateway import ModelGateway
+from aristotle.quality import is_abstract_only_evidence
 from aristotle.store.repository import RepositoryBroker
+
+_FOOTNOTE_REF_RE = re.compile(r"\[\^((?:ev|clm)_[A-Za-z0-9_-]+)\]")
 
 _CALLOUT_RE = re.compile(
     r"^>\s*\[!feedback\]([^\n]*)\n((?:^>.*\n?)*)",
@@ -189,7 +192,7 @@ class WikiCompiler:
     ) -> list[Path]:
         collect_workspace_feedback(self.cfg, self.broker)
         self.broker.deduplicate_active_claims(aim_id=scope_aim_id)
-        self.broker.sync_review_tiers()
+        self.broker.sync_evidence_tiers(cfg=self.cfg.quality)
         nodes, node_map = load_aims_file(self.cfg.aims_path, write_missing_ids=False)
         if self.cfg.raw_aims_dir.is_dir():
             folder_paths = ensure_aim_folder_tree(self.cfg.raw_aims_dir, nodes, node_map)
@@ -209,6 +212,7 @@ class WikiCompiler:
         self.broker.upsert_run(run_rec)
 
         sources_map = self.broker.get_sources_map()
+        all_evidence_map = self.broker.get_all_active_evidence_map()
         written_pages: list[Path] = []
         aims_wiki_dir = self.cfg.wiki_dir / "aims"
         aims_wiki_dir.mkdir(parents=True, exist_ok=True)
@@ -231,6 +235,7 @@ class WikiCompiler:
                 subtree_nodes=subtree_nodes,
                 node_map=node_map,
                 sources_map=sources_map,
+                all_evidence_map=all_evidence_map,
                 protected_spans=protected_spans,
                 wiki_model=wiki_model,
                 run_id=run_id,
@@ -263,12 +268,52 @@ class WikiCompiler:
                 out.extend(self._collect_subtree(cid, node_map))
         return out
 
+    def _format_evidence_footnote(
+        self,
+        fn_id: str,
+        source_id: str,
+        quote: str,
+        locator: str,
+        sources_map: dict[str, dict[str, object]],
+    ) -> tuple[str, bool]:
+        smeta = sources_map.get(source_id, {})
+        kind_val = str(smeta.get("kind") or SourceKind.PRIMARY_PAPER.value)
+        try:
+            kind_enum = SourceKind(kind_val)
+        except ValueError:
+            kind_enum = SourceKind.PRIMARY_PAPER
+        temp_src = SourceRecord(
+            source_id=source_id,
+            work_group_id=f"work:{source_id}",
+            kind=kind_enum,
+            title=str(smeta.get("title") or ""),
+            abstract=str(smeta.get("abstract") or ""),
+            full_text=str(smeta.get("full_text") or ""),
+        )
+        is_abs = is_abstract_only_evidence(temp_src, locator)
+        cites = smeta.get("citation_count", 0)
+        rcr = smeta.get("nih_rcr")
+        citing_groups = smeta.get("independent_citing_groups", 0)
+        rcr_txt = f", RCR={rcr:.2f}" if isinstance(rcr, (int, float)) else ""
+        access_txt = (
+            "curated-db"
+            if kind_enum in (SourceKind.UNIPROT, SourceKind.PDB, SourceKind.NCBI_RECORD)
+            else ("abstract-only" if is_abs else "full-text")
+        )
+        fn_line = (
+            f"[^{fn_id}]: `{source_id}` ({smeta.get('title', '')}; cites={cites}{rcr_txt}, "
+            f"citing_groups={citing_groups}, access={access_txt}) — "
+            f'"{quote}" ({locator})'
+        )
+        return fn_line, is_abs
+
     def _render_verified_wiki_page(
         self,
         top: AimNode,
         subtree_nodes: list[AimNode],
         node_map: dict[str, AimNode],
         sources_map: dict[str, dict[str, object]],
+        all_evidence_map: dict[str, dict[str, object]],
         protected_spans: list[str],
         wiki_model: str,
         run_id: str,
@@ -289,6 +334,9 @@ class WikiCompiler:
             lines.extend([f"**Core Question:** {top.question}", ""])
 
         footnotes: list[str] = []
+        emitted_fn_ids: set[str] = set()
+        referenced_parent_fns: list[str] = []
+
         for node in subtree_nodes:
             heading_prefix = "##" if node.aim_id == top.aim_id else "###"
             if node.aim_id != top.aim_id:
@@ -312,6 +360,7 @@ class WikiCompiler:
                         sec_body = rollup_sections.get(sec_name)
                         if sec_body:
                             lines.extend([f"{sec_prefix} {sec_name}", "", sec_body, ""])
+                            referenced_parent_fns.extend(_FOOTNOTE_REF_RE.findall(sec_body))
 
             claims = self.broker.get_claims_for_aim(node.aim_id)
             if not claims:
@@ -338,20 +387,46 @@ class WikiCompiler:
                 lines.append(f"#### {tier.badge}")
                 for c in t_claims:
                     fn_tags: list[str] = []
+                    claim_is_abs = bool(c.evidence)
                     for ev in c.evidence:
                         fn_id = ev.evidence_id
                         fn_tags.append(f"[^{fn_id}]")
-                        smeta = sources_map.get(ev.source_id, {})
-                        cites = smeta.get("citation_count", 0)
-                        rcr = smeta.get("nih_rcr")
-                        rcr_txt = f", RCR={rcr:.2f}" if isinstance(rcr, (int, float)) else ""
-                        footnotes.append(
-                            f"[^{fn_id}]: `{ev.source_id}` ({smeta.get('title', '')}; cites={cites}{rcr_txt}) — "
-                            f'"{ev.quote}" ({ev.locator})'
+                        fn_line, is_abs = self._format_evidence_footnote(
+                            fn_id=fn_id,
+                            source_id=ev.source_id,
+                            quote=ev.quote,
+                            locator=ev.locator,
+                            sources_map=sources_map,
                         )
+                        if not is_abs:
+                            claim_is_abs = False
+                        if fn_id not in emitted_fn_ids:
+                            emitted_fn_ids.add(fn_id)
+                            footnotes.append(fn_line)
                     cite_str = " ".join(fn_tags)
-                    lines.append(f"- {c.statement} {cite_str}".strip())
+                    abs_prefix = (
+                        "[abstract-only] "
+                        if claim_is_abs and "abstract-only" not in c.statement.lower()
+                        else ""
+                    )
+                    lines.append(f"- {abs_prefix}{c.statement} {cite_str}".strip())
                 lines.append("")
+
+        # Resolve any `[^ev_...]` referenced in parent roll-up sections that were not already emitted by child lists
+        for ref_id in dict.fromkeys(referenced_parent_fns):
+            if ref_id in emitted_fn_ids:
+                continue
+            ev_meta = all_evidence_map.get(ref_id)
+            if ev_meta:
+                fn_line, _ = self._format_evidence_footnote(
+                    fn_id=ref_id,
+                    source_id=str(ev_meta["source_id"]),
+                    quote=str(ev_meta["quote"]),
+                    locator=str(ev_meta["locator"]),
+                    sources_map=sources_map,
+                )
+                emitted_fn_ids.add(ref_id)
+                footnotes.append(fn_line)
 
         if protected_spans:
             lines.extend(

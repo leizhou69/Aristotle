@@ -14,6 +14,7 @@ from typing import Any
 
 import duckdb
 
+from aristotle.config import QualityConfig
 from aristotle.domain.models import (
     AimNode,
     ArtifactRecord,
@@ -22,6 +23,8 @@ from aristotle.domain.models import (
     CritiqueRecord,
     DiscoverySubmission,
     EvidenceItem,
+    EvidenceStance,
+    EvidenceTier,
     FeedbackRecord,
     RunRecord,
     SequenceRecord,
@@ -29,6 +32,14 @@ from aristotle.domain.models import (
     SourceQuality,
     SourceRecord,
     StructureRecord,
+)
+from aristotle.quality import (
+    assign_evidence_tier,
+    is_abstract_only_evidence,
+    is_hypothesis_or_speculative_evidence,
+    is_provisional_or_single_group_statement,
+    is_review_or_editorial_source,
+    is_secondary_citation_evidence,
 )
 
 _FORBIDDEN_READONLY_SQL = re.compile(
@@ -297,6 +308,7 @@ class RepositoryBroker:
             for art in sub.proposed_artifacts:
                 self._upsert_artifact(conn, art)
             self._enforce_review_tier_cap(conn)
+            self._sync_evidence_tiers_conn(conn)
         self.export_state_jsonl()
 
     def _enforce_review_tier_cap(self, conn: duckdb.DuckDBPyConnection) -> int:
@@ -319,13 +331,170 @@ class RepositoryBroker:
             )
         return len(rows)
 
-    def sync_review_tiers(self) -> int:
-        """Enforce the Tier 3 cap on all active claims citing `review` sources and export JSONL state."""
+    def _sync_evidence_tiers_conn(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        cfg: QualityConfig | None = None,
+    ) -> int:
+        """Re-evaluate active claim tiers honestly against source metadata, full-text access, and claim-level replication."""
+        claim_rows = conn.execute(
+            """
+            SELECT claim_id, statement, evidence_tier, independent_replications, contradicting_groups
+            FROM claims
+            WHERE status = 'active'
+            """
+        ).fetchall()
+        if not claim_rows:
+            return 0
+
+        ev_rows = conn.execute(
+            """
+            SELECT ce.claim_id, ce.evidence_id, ce.source_id, ce.stance, ce.author_disjoint, ce.quote, ce.locator,
+                   s.work_group_id, s.kind, s.title, s.abstract, s.full_text, s.venue, s.pub_year,
+                   s.is_peer_reviewed, s.is_retracted, s.raw_metadata,
+                   q.citation_count, q.citations_per_year, q.nih_rcr, q.nih_percentile,
+                   q.independent_citing_groups, q.self_followup_count, q.contradicting_citing_groups, q.db_quality
+            FROM claim_evidence ce
+            JOIN sources s ON ce.source_id = s.source_id
+            LEFT JOIN source_quality q ON ce.source_id = q.source_id
+            """
+        ).fetchall()
+
+        ev_by_claim: dict[str, list[tuple[Any, ...]]] = {}
+        for er in ev_rows:
+            ev_by_claim.setdefault(str(er[0]), []).append(er)
+
+        updated = 0
+        for cid, stmt, cur_tier, cur_indep, cur_contra in claim_rows:
+            items = ev_by_claim.get(str(cid), [])
+            if not items:
+                continue
+
+            # Select primary origin evidence item (fallback to first)
+            primary_row = next((r for r in items if r[3] == EvidenceStance.PRIMARY_ORIGIN.value), items[0])
+            (
+                _cid,
+                _ev_id,
+                src_id,
+                _stance,
+                _au_disj,
+                quote,
+                locator,
+                wg_id,
+                s_kind,
+                title,
+                abstract,
+                full_text,
+                venue,
+                pub_year,
+                is_pr,
+                is_ret,
+                raw_meta_raw,
+                cites,
+                cpy,
+                rcr,
+                pct,
+                citing_grps,
+                self_fup,
+                contra_grps,
+                db_q_raw,
+            ) = primary_row
+
+            raw_meta = json.loads(raw_meta_raw) if isinstance(raw_meta_raw, str) else (raw_meta_raw or {})
+            db_q = json.loads(db_q_raw) if isinstance(db_q_raw, str) else (db_q_raw or {})
+            if not isinstance(raw_meta, dict):
+                raw_meta = {}
+            if not isinstance(db_q, dict):
+                db_q = {}
+
+            src = SourceRecord(
+                source_id=str(src_id),
+                work_group_id=str(wg_id or f"work:{src_id}"),
+                kind=SourceKind(s_kind) if s_kind else SourceKind.PRIMARY_PAPER,
+                title=str(title or ""),
+                abstract=str(abstract or ""),
+                full_text=str(full_text or ""),
+                venue=str(venue or ""),
+                pub_year=int(pub_year) if pub_year is not None else None,
+                is_peer_reviewed=bool(is_pr) if is_pr is not None else True,
+                is_retracted=bool(is_ret),
+                raw_metadata=raw_meta,
+            )
+
+            # Promote mis-indexed review-only venues to `review` kind in DB too
+            if src.kind != SourceKind.REVIEW and is_review_or_editorial_source(src):
+                conn.execute("UPDATE sources SET kind = 'review' WHERE source_id = ?", [src.source_id])
+                src = src.model_copy(update={"kind": SourceKind.REVIEW})
+
+            qual = SourceQuality(
+                source_id=src.source_id,
+                citation_count=int(cites or 0),
+                citations_per_year=float(cpy or 0.0),
+                nih_rcr=float(rcr) if rcr is not None else None,
+                nih_percentile=float(pct) if pct is not None else None,
+                independent_citing_groups=int(citing_grps or 0),
+                self_followup_count=int(self_fup or 0),
+                contradicting_citing_groups=int(contra_grps or 0),
+                db_quality=db_q,
+            )
+
+            # True claim-level independent replications require distinct author-disjoint corroborating sources
+            rep_sources = {
+                str(r[2])
+                for r in items
+                if r[3] == EvidenceStance.INDEPENDENT_REPLICATION.value
+                and bool(r[4])
+                and str(r[2]) != str(src_id)
+            }
+            true_indep = len(rep_sources)
+            contra_sources = {
+                str(r[2])
+                for r in items
+                if r[3] == EvidenceStance.CONTRADICTS.value
+            }
+            eff_contra = max(
+                int(cur_contra or 0),
+                len(contra_sources),
+                1 if str(cur_tier) == EvidenceTier.CONTESTED.value else 0,
+            )
+
+            is_abs_only = is_abstract_only_evidence(src, str(locator or ""))
+            is_sec, _ = is_secondary_citation_evidence(str(quote or ""), str(locator or ""), str(stmt or ""))
+            is_hyp, _ = is_hypothesis_or_speculative_evidence(str(quote or ""), str(locator or ""), str(stmt or ""))
+            is_prov = is_provisional_or_single_group_statement(str(stmt or ""))
+
+            expected_tier = assign_evidence_tier(
+                primary_source=src,
+                quality=qual,
+                independent_replications=true_indep,
+                contradicting_groups=eff_contra,
+                cfg=cfg,
+                is_abstract_only=is_abs_only,
+                is_secondary_citation=is_sec,
+                is_hypothesis_or_model=is_hyp,
+                is_provisional_statement=is_prov,
+            )
+
+            if str(cur_tier) != expected_tier.value or int(cur_indep or 0) != true_indep:
+                conn.execute(
+                    "UPDATE claims SET evidence_tier = ?, independent_replications = ? WHERE claim_id = ?",
+                    [expected_tier.value, true_indep, cid],
+                )
+                updated += 1
+        return updated
+
+    def sync_evidence_tiers(self, cfg: QualityConfig | None = None) -> int:
+        """Re-evaluate all active claim tiers honestly (preventing citation-count/abstract-only/secondary Tier 1 inflation)."""
         with self._writer_conn() as conn:
             updated = self._enforce_review_tier_cap(conn)
+            updated += self._sync_evidence_tiers_conn(conn, cfg=cfg)
         if updated > 0:
             self.export_state_jsonl()
         return updated
+
+    def sync_review_tiers(self) -> int:
+        """Enforce the Tier 3 cap on review/editorial sources and sync all evidence tiers."""
+        return self.sync_evidence_tiers()
 
     def deduplicate_active_claims(self, aim_id: str | None = None) -> int:
         """Deduplicate already-stored active claims for the same `(aim_id, source_id, perspective)`."""
@@ -967,7 +1136,8 @@ class RepositoryBroker:
                 """
                 SELECT s.source_id, s.title, s.venue, s.pub_year, s.is_retracted,
                        s.abstract, s.full_text,
-                       q.citation_count, q.nih_rcr, q.independent_citing_groups
+                       q.citation_count, q.nih_rcr, q.independent_citing_groups,
+                       s.kind, s.is_peer_reviewed, s.raw_metadata
                 FROM sources s
                 LEFT JOIN source_quality q ON s.source_id = q.source_id
                 """
@@ -984,6 +1154,41 @@ class RepositoryBroker:
                 "citation_count": r[7] or 0,
                 "nih_rcr": r[8],
                 "independent_citing_groups": r[9] or 0,
+                "kind": r[10] or SourceKind.PRIMARY_PAPER.value,
+                "is_peer_reviewed": bool(r[11]) if r[11] is not None else True,
+                "raw_metadata": json.loads(r[12]) if isinstance(r[12], str) else (r[12] or {}),
+            }
+            for r in rows
+        }
+
+    def get_all_active_evidence_map(self) -> dict[str, dict[str, Any]]:
+        """Return `{evidence_id: {...}}` for all evidence rows linked to active claims."""
+        with self._writer_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT ce.evidence_id, ce.claim_id, c.aim_id, c.statement, c.evidence_tier,
+                       c.independent_replications, ce.source_id, ce.stance, ce.author_disjoint,
+                       ce.quote, ce.locator, ce.match_score, ce.evidence_file
+                FROM claim_evidence ce
+                JOIN claims c ON ce.claim_id = c.claim_id
+                WHERE c.status = 'active'
+                """
+            ).fetchall()
+        return {
+            str(r[0]): {
+                "evidence_id": str(r[0]),
+                "claim_id": str(r[1]),
+                "aim_id": str(r[2]),
+                "statement": str(r[3]),
+                "evidence_tier": str(r[4]),
+                "independent_replications": int(r[5] or 0),
+                "source_id": str(r[6]),
+                "stance": str(r[7]),
+                "author_disjoint": bool(r[8]),
+                "quote": str(r[9]),
+                "locator": str(r[10]),
+                "match_score": float(r[11]),
+                "evidence_file": r[12],
             }
             for r in rows
         }

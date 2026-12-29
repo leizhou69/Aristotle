@@ -322,7 +322,7 @@ def serialize_evidence_card(
         "---\n"
         f"# Evidence Card — `{source_id}`\n\n"
         f"**Source:** {title}\n\n"
-        f"**Quality:** {tier_badge} · Citations: {cites} · NIH RCR: {rcr_str} · Independent groups: {indep}\n\n"
+        f"**Quality:** {tier_badge} · Citations: {cites} · NIH RCR: {rcr_str} · Independent citing groups: {indep}\n\n"
         f"## Extracted Claim (`{claim_id}`)\n"
         f"{statement}\n\n"
         f"## Verified Quote ({locator})\n"

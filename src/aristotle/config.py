@@ -42,9 +42,9 @@ class InternalCriticConfig:
     default_effort: str = "high"
     fallback_models: list[str] = field(
         default_factory=lambda: [
-            "openai/gpt-4.1",
-            "anthropic/claude-sonnet-4-5",
-            "gemini/gemini-2.5-pro",
+            "openai/gpt-6.3-astra",
+            "anthropic/claude-opus-5-6",
+            "gemini/gemini-4-neon",
         ]
     )
 
@@ -72,14 +72,14 @@ class ModelProfile:
             return self.roles[role]
         if "*" in self.roles:
             return self.roles["*"]
-        return "anthropic/claude-sonnet-4-5"
+        return "gemini/gemini-4-neon"
 
 
 @dataclass
 class WorkspaceConfig:
     root: Path
     project_name: str = "aristotle-project"
-    default_profile: str = "default"
+    default_profile: str = "gemini_neon"
     max_concurrent_subagents: int = 4
     shared_cache_dir: Path | None = None
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
@@ -142,7 +142,7 @@ class WorkspaceConfig:
             return self.profiles[target]
         if "default" in self.profiles:
             return self.profiles["default"]
-        return ModelProfile(name=target, roles={"*": "anthropic/claude-sonnet-4-5"})
+        return ModelProfile(name=target, roles={"*": "gemini/gemini-4-neon"})
 
 
 def find_workspace_root(start: Path | None = None) -> Path:
@@ -205,9 +205,9 @@ def load_workspace_config(workspace_or_child: Path | None = None) -> WorkspaceCo
             critic_raw.get(
                 "fallback_models",
                 [
-                    "openai/gpt-4.1",
-                    "anthropic/claude-sonnet-4-5",
-                    "gemini/gemini-2.5-pro",
+                    "openai/gpt-6.3-astra",
+                    "anthropic/claude-opus-5-6",
+                    "gemini/gemini-4-neon",
                 ],
             )
         ),
@@ -234,7 +234,7 @@ def load_workspace_config(workspace_or_child: Path | None = None) -> WorkspaceCo
     return WorkspaceConfig(
         root=root,
         project_name=str(proj.get("name", root.name)),
-        default_profile=str(proj.get("default_profile", "default")),
+        default_profile=str(proj.get("default_profile", "gemini_neon")),
         max_concurrent_subagents=int(proj.get("max_concurrent_subagents", 4)),
         shared_cache_dir=shared_cache,
         discovery=discovery,

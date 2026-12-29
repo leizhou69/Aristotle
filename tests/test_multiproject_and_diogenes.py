@@ -222,16 +222,26 @@ async def test_internal_critic_config_and_structured_truncation_retry(tmp_path: 
     from aristotle.config import load_workspace_config
     from aristotle.models.gateway import CompletionResult, LiveModelGateway
 
-    # 1. Verify [Internal_critic] + profile effort/structured_max_tokens parsing
+    # 1. Verify [Internal_critic] + profile effort/structured_max_tokens parsing & frontier defaults
     ws = tmp_path / "ws_new"
     cfg = init_workspace(ws, project_name="Test New Config")
+    assert cfg.default_profile == "gemini_neon"
+    assert cfg.internal_critic.fallback_models == [
+        "openai/gpt-6.3-astra",
+        "anthropic/claude-opus-5-6",
+        "gemini/gemini-4-neon",
+    ]
     neon_prof = cfg.get_profile("gemini_neon")
     assert neon_prof.model_for_role("extractor") == "gemini/gemini-4-neon"
-    assert neon_prof.model_for_role("Internal_critic") == "openai/gpt-4.1"
+    assert neon_prof.model_for_role("Internal_critic") == "openai/gpt-6.3-astra"
     assert neon_prof.effort == "high"
     assert neon_prof.structured_max_tokens == 32768
     assert "effort" not in neon_prof.roles
     assert "structured_max_tokens" not in neon_prof.roles
+    assert cfg.get_profile("openai").model_for_role("extractor") == "openai/gpt-6.3-astra"
+    assert cfg.get_profile("openai").model_for_role("Internal_critic") == "anthropic/claude-opus-5-6"
+    assert cfg.get_profile("anthropic").model_for_role("extractor") == "anthropic/claude-opus-5-6"
+    assert cfg.get_profile("anthropic").model_for_role("Internal_critic") == "openai/gpt-6.3-astra"
     assert cfg.internal_critic.enforce_disjoint_family is True
     assert cfg.diogenes is cfg.internal_critic
     assert InternalCritic is DiogenesCritic

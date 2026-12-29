@@ -2,7 +2,7 @@
 
 [project]
 name = "{project_name}"
-default_profile = "default"
+default_profile = "gemini_neon"
 max_concurrent_subagents = 4
 shared_cache_dir = "~/.cache/aristotle/sha256"
 
@@ -23,41 +23,50 @@ pdb_high_res_angstrom = 2.5
 enforce_disjoint_family = true
 default_effort = "high"
 fallback_models = [
-    "openai/gpt-4.1",
-    "anthropic/claude-sonnet-4-5",
-    "gemini/gemini-2.5-pro",
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-opus-5-6",
+    "gemini/gemini-4-neon",
 ]
 
 [models.profiles.default]
-planner = "anthropic/claude-sonnet-4-5"
-screener = "anthropic/claude-haiku-4-5"
-extractor = "anthropic/claude-sonnet-4-5"
-quality_critic = "gemini/gemini-2.5-pro"
-rollup_writer = "anthropic/claude-sonnet-4-5"
-wiki_compiler = "anthropic/claude-sonnet-4-5"
-Internal_critic = "openai/gpt-4.1"
-structured_max_tokens = 16384
+planner = "gemini/gemini-4-neon"
+screener = "gemini/gemini-4-neon"
+extractor = "gemini/gemini-4-neon"
+quality_critic = "gemini/gemini-4-neon"
+rollup_writer = "gemini/gemini-4-neon"
+wiki_compiler = "gemini/gemini-4-neon"
+Internal_critic = "openai/gpt-6.3-astra"
+effort = "high"
+structured_max_tokens = 32768
+
+[models.profiles.anthropic]
+"*" = "anthropic/claude-opus-5-6"
+effort = "high"
+structured_max_tokens = 32768
+Internal_critic = "openai/gpt-6.3-astra"
 
 [models.profiles.openai]
-"*" = "openai/gpt-4.1"
-Internal_critic = "anthropic/claude-sonnet-4-5"
-structured_max_tokens = 16384
+"*" = "openai/gpt-6.3-astra"
+effort = "high"
+structured_max_tokens = 32768
+Internal_critic = "anthropic/claude-opus-5-6"
 
 [models.profiles.gemini]
-"*" = "gemini/gemini-2.5-pro"
-Internal_critic = "openai/gpt-4.1"
-structured_max_tokens = 24576
+"*" = "gemini/gemini-4-neon"
+effort = "high"
+structured_max_tokens = 32768
+Internal_critic = "openai/gpt-6.3-astra"
 
 [models.profiles.gemini_neon]
 "*" = "gemini/gemini-4-neon"
 effort = "high"
 structured_max_tokens = 32768
-Internal_critic = "openai/gpt-4.1"
+Internal_critic = "openai/gpt-6.3-astra"
 
 [models.profiles.local]
 "*" = "openai/local-model"
 api_base = "http://localhost:8000/v1"
-Internal_critic = "anthropic/claude-sonnet-4-5"
+Internal_critic = "anthropic/claude-opus-5-6"
 structured_max_tokens = 16384
 
 [models.profiles.mock]
